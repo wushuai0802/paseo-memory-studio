@@ -2,14 +2,23 @@
   "id": "memory-studio",
   "name": "Memory Studio",
   "description": "Cross-agent shared memory, zero-token context guard, two-mode session relay handoff, and visual memory console for Paseo.",
-  "media": [],
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hub-en.png",
+    "assets/projects-en.png",
+    "assets/guard-en.png"
+  ],
   "requirements": {
     "paseo": ">=0.21.5"
   },
   "translations": {
     "zh-CN": {
       "name": "记忆工作台",
-      "description": "面向 Paseo 的跨 Agent 共享记忆、零额外 Token 上下文护栏、双模式跨窗接力交接与可视化记忆工作台。"
+      "description": "面向 Paseo 的跨 Agent 共享记忆、零额外 Token 上下文护栏、双模式跨窗接力交接与可视化记忆工作台。",
+      "media": [
+        "assets/hub-zh.png",
+        "assets/projects-zh.png"
+      ]
     }
   }
 }

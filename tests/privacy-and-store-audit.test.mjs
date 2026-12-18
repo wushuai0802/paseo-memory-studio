@@ -61,7 +61,9 @@ describe("Privacy de-privatization & Paseo Plugin Registry compliance audit", ()
 
     for (const file of files) {
       if (statSync(file).size > 2 * 1024 * 1024) continue;
-      const text = readFileSync(file, "utf8").toLowerCase();
+      const text = readFileSync(file, "utf8")
+        .toLowerCase()
+        .replace(/https?:\/\/github\.com\/[^/\s"']+\/paseo-memory-studio\b/gi, "");
       for (const term of terms) {
         if (text.includes(term)) {
           hits.push(`${relative(projectRoot, file)} matched [${term.length}ch term]`);
@@ -96,21 +98,39 @@ describe("Privacy de-privatization & Paseo Plugin Registry compliance audit", ()
     assert.deepEqual(violations, [], `Client boundary violations:\n${violations.join("\n")}`);
   });
 
-  it("ships valid manifest metadata and store-compliant OVERVIEW.md / OVERVIEW.zh-CN.md without install commands", () => {
+  it("ships valid manifest metadata, verified PNG icon/media assets, and store-compliant OVERVIEW files", () => {
     const manifest = JSON.parse(readFileSync(join(projectRoot, "paseo-plugin.json"), "utf8"));
     assert.equal(manifest.id, "memory-studio");
     assert.equal(typeof manifest.name, "string");
     assert.equal(typeof manifest.description, "string");
     assert.ok(manifest.requirements?.paseo);
-    assert.ok(Array.isArray(manifest.media));
+    assert.equal(typeof manifest.icon, "string");
+    assert.match(manifest.icon, /^assets\/[a-z0-9_.-]+\.png$/i);
+    assert.ok(existsSync(join(projectRoot, manifest.icon)), "manifest.icon file missing");
+    assert.ok(statSync(join(projectRoot, manifest.icon)).size > 1024, "manifest.icon too small");
+
+    assert.ok(Array.isArray(manifest.media) && manifest.media.length >= 1);
     assert.ok(manifest.translations?.["zh-CN"]?.name);
     assert.ok(manifest.translations?.["zh-CN"]?.description);
+    assert.ok(
+      Array.isArray(manifest.translations?.["zh-CN"]?.media) &&
+        manifest.translations["zh-CN"].media.length >= 1,
+    );
+
+    for (const relMedia of [...manifest.media, ...manifest.translations["zh-CN"].media]) {
+      assert.match(relMedia, /^assets\/[a-z0-9_.-]+\.png$/i);
+      assert.equal(relMedia.includes(".."), false);
+      const absMedia = join(projectRoot, relMedia);
+      assert.equal(existsSync(absMedia), true, `Missing media file: ${relMedia}`);
+      assert.ok(statSync(absMedia).size > 1024, `Media file too small: ${relMedia}`);
+    }
 
     const forbiddenOverview = [
       /\bpaseo\s+plugin\s+add\b/i,
       /\bnpm\s+install\b/i,
       /\bnpm\s+i\s+/i,
       /img\.shields\.io/i,
+      /—/,
     ];
     for (const docName of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
       const docPath = join(projectRoot, docName);

@@ -5,12 +5,21 @@
   "license": "Apache-2.0",
   "private": false,
   "type": "module",
+  "homepage": "https://github.com/wushuai0802/paseo-memory-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wushuai0802/paseo-memory-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wushuai0802/paseo-memory-studio/issues"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "README.md",
     "LICENSE",
+    "assets/",
     "index.client.tsx",
     "index.server.ts",
     "client/",

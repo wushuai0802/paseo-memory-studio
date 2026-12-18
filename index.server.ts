@@ -1,0 +1,311 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  guardActionRpc,
+  guardStatusRpc,
+  guardSubscribe,
+  handoffExecuteRpc,
+  handoffOptionsRpc,
+  memoryArchiveRpc,
+  memoryCandidatesRpc,
+  memoryContextRpc,
+  memoryHealthRpc,
+  memoryResolveScopeRpc,
+  memorySearchRpc,
+  memoryStoreRpc,
+  memoryStudioSettings,
+  memoryStudioSettingsSchema,
+  type MemoryStudioSettingsValues,
+  memoryUpdateRpc,
+  memoryWebInfoRpc,
+} from "./shared/contracts.js";
+import { buildLockedSystemPrompt } from "./shared/handoff-prompt.js";
+import { appendAuditEvent } from "./server/audit-log.js";
+import { fetchWorkspaceContext } from "./server/context-builder.js";
+import { ContextGuardService } from "./server/context-guard.js";
+import {
+  handleMemoryArchive,
+  handleMemoryCandidates,
+  handleMemoryContext,
+  handleMemoryHealth,
+  handleMemoryResolveScope,
+  handleMemorySearch,
+  handleMemoryStore,
+  handleMemoryUpdate,
+  makeDefaultSettings,
+} from "./server/handlers.js";
+import { HandoffOrchestrator } from "./server/handoff-orchestrator.js";
+import { resolveLiveWorkspaceScope } from "./server/registry-loader.js";
+import { closeLocalStorageProviders, resolveStorageProvider } from "./server/storage/index.js";
+import { MemoryWebConsoleServer } from "./server/web-console.js";
+
+function isProviderInjectionEnabled(
+  provider: string,
+  settings: MemoryStudioSettingsValues,
+): boolean {
+  const normalized = provider.toLowerCase();
+  if (normalized === "claude" || normalized.startsWith("claude/")) {
+    return settings.injectClaude;
+  }
+  if (normalized === "codex" || normalized.startsWith("codex/")) {
+    return settings.injectCodex;
+  }
+  if (normalized === "antigravity" || normalized.startsWith("antigravity/")) {
+    return settings.injectAntigravity;
+  }
+  return true;
+}
+
+function readLockedMetadata(metadata: Readonly<Record<string, unknown>> | undefined) {
+  const raw = metadata?.["memoryStudio.handedOff"];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.toAgentId !== "string" || !obj.toAgentId) return null;
+  return {
+    toAgentId: obj.toAgentId,
+    toTitle: typeof obj.toTitle === "string" ? obj.toTitle : obj.toAgentId,
+    relayRound: typeof obj.relayRound === "number" && obj.relayRound >= 1 ? obj.relayRound : 1,
+    handedOffAt: typeof obj.handedOffAt === "string" ? obj.handedOffAt : "previously",
+  };
+}
+
+export default function contribute(server: PluginServerContext) {
+  const settingsHandle = server.registerSettings(memoryStudioSettings);
+
+  const readSettings = async (): Promise<MemoryStudioSettingsValues> => {
+    try {
+      const state = await settingsHandle.read();
+      if (state.status === "ready") {
+        const parsed = memoryStudioSettingsSchema.safeParse(state.values);
+        if (parsed.success) return parsed.data;
+      }
+    } catch (err) {
+      console.warn(
+        "[memory-studio] failed to read settings, using defaults:",
+        err instanceof Error ? err.message : "unknown",
+      );
+    }
+    return makeDefaultSettings();
+  };
+
+  const guard = new ContextGuardService({
+    getSettings: readSettings,
+    notifications: server.notifications,
+  });
+
+  const orchestrator = new HandoffOrchestrator({
+    guard,
+    getSettings: readSettings,
+  });
+
+  const webConsole = new MemoryWebConsoleServer({
+    getSettings: readSettings,
+  });
+
+  void readSettings().then((cfg) => webConsole.applySettings(cfg));
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    if (state.status === "ready") {
+      const parsed = memoryStudioSettingsSchema.safeParse(state.values);
+      if (parsed.success) {
+        void webConsole.applySettings(parsed.data);
+      }
+    }
+  });
+
+  server.handle(memoryHealthRpc, (_input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryHealth(readSettings);
+  });
+  server.handle(memoryResolveScopeRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryResolveScope(input, readSettings);
+  });
+  server.handle(memorySearchRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemorySearch(input, readSettings);
+  });
+  server.handle(memoryContextRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryContext(input, readSettings);
+  });
+  server.handle(memoryStoreRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryStore(input, readSettings);
+  });
+  server.handle(memoryUpdateRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryUpdate(input, readSettings);
+  });
+  server.handle(memoryArchiveRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryArchive(input, readSettings);
+  });
+  server.handle(memoryCandidatesRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return handleMemoryCandidates(input, readSettings);
+  });
+  server.handle(memoryWebInfoRpc, async (_input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    const cfg = await readSettings();
+    return webConsole.applySettings(cfg);
+  });
+
+  server.handle(guardStatusRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return guard.getStatus(ctx.paseo, input.agentId, { refresh: input.refresh });
+  });
+
+  server.handle(guardActionRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return guard.applyAction(ctx.paseo, input.agentId, input.action, input.snoozeTurns);
+  });
+
+  server.handle(guardSubscribe, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    if (ctx.signal.aborted) {
+      return () => {};
+    }
+    const unsubscribe = guard.subscribe(input.agentId, (status) => {
+      if (!ctx.signal.aborted) {
+        void ctx.push(status).catch(() => {});
+      }
+    });
+    void guard
+      .getStatus(ctx.paseo, input.agentId, { refresh: false })
+      .then((initialStatus) => {
+        if (!ctx.signal.aborted) {
+          return ctx.push(initialStatus);
+        }
+        return undefined;
+      })
+      .catch(() => {});
+
+    return () => {
+      unsubscribe();
+    };
+  });
+
+  server.handle(handoffOptionsRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return orchestrator.getOptions(ctx.paseo, input.agentId);
+  });
+
+  server.handle(handoffExecuteRpc, (input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return orchestrator.executeHandoff(ctx.paseo, input);
+  });
+
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+    if (
+      request.background ||
+      request.purpose === "history" ||
+      !request.capabilities.appendSystemPrompt
+    ) {
+      return;
+    }
+
+    const cfg = await readSettings();
+    const locked = guard.getLockedInfo(request.agentId) ?? readLockedMetadata(request.metadata);
+    if (locked) {
+      return {
+        ...request,
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          buildLockedSystemPrompt({
+            sourceAgentId: request.agentId,
+            toAgentId: locked.toAgentId,
+            toTitle: locked.toTitle,
+            relayRound: locked.relayRound,
+            handedOffAt: locked.handedOffAt,
+            locale: cfg.locale,
+          }),
+        ],
+      };
+    }
+
+    const registryPath = cfg.projectRegistryPath || undefined;
+    const { scope } = resolveLiveWorkspaceScope(request.cwd, { filePath: registryPath });
+    if (scope.sensitiveBlocked) {
+      appendAuditEvent({
+        source: "paseo-open",
+        action: "blocked-sensitive-path",
+        store: scope.store,
+        projectSlug: scope.projectSlug,
+        status: "blocked",
+        detail: `Skipped injection in sensitive workspace (${scope.sensitiveReason ?? "sensitive"})`,
+      });
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          PASEO_MEMORY_STUDIO: "1",
+        },
+      };
+    }
+
+    if (!cfg.injectOnOpen || !isProviderInjectionEnabled(request.provider, cfg)) {
+      return;
+    }
+
+    try {
+      const provider = await resolveStorageProvider(cfg);
+      const bundle = await fetchWorkspaceContext({
+        provider,
+        cwd: request.cwd,
+        maxInjectChars: cfg.maxInjectChars,
+        timeoutMs: cfg.injectTimeoutMs,
+        limit: 4,
+        registryPath,
+        locale: cfg.locale,
+      });
+
+      if (!bundle.systemPromptBlock) return;
+
+      appendAuditEvent({
+        source: "paseo-open",
+        action: "inject",
+        store: bundle.scope.store,
+        projectSlug: bundle.scope.projectSlug,
+        status: "ok",
+        detail: `Injected ${bundle.systemPromptBlock.length} chars (notes ${bundle.openNotes.length}, canonical ${bundle.canonicalItems.length})`,
+      });
+
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          PASEO_MEMORY_STUDIO: "1",
+        },
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          bundle.systemPromptBlock,
+        ],
+      };
+    } catch (err) {
+      console.warn(
+        "[memory-studio] agent.open.before inject skipped:",
+        err instanceof Error ? err.message : "unknown",
+      );
+      return;
+    }
+  });
+
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, context) => {
+    webConsole.attachPaseoApi(context?.paseo);
+    await guard.onTurnAfter(payload, context, async (agentId, pending, turnId) => {
+      await orchestrator.completePendingRefine(context.paseo, agentId, pending, turnId);
+    });
+  });
+
+  const removeArchiveAfterHook = server.addHook("agent.archive.after", async (payload) => {
+    await guard.onArchiveAfter(payload.agent.id);
+  });
+
+  return () => {
+    unsubscribeSettings();
+    void webConsole.stop();
+    closeLocalStorageProviders();
+    removeArchiveAfterHook();
+    removeTurnAfterHook();
+    removeOpenHook();
+  };
+}

@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Memory Studio
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue! Please strip any API keys, tokens, or private paths before submitting.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: storage_mode
+    attributes:
+      label: Storage mode
+      options:
+        - local (default SQLite/JSON)
+        - self-hosted (mcp-memory-service)
+        - cloud
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Paseo version, Node.js version, and plugin version.
+      placeholder: "OS: Windows 11 / macOS\nPaseo: 0.21.5\nNode: 22.x\nPlugin: 1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or reproduction steps
+      description: Output from `paseo plugin logs memory-studio` (redacted).

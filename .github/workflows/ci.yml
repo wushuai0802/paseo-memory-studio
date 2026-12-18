@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install root devDependencies
+        run: npm ci
+      - name: Install web dependencies
+        run: npm --prefix web ci
+      - name: Typecheck plugin
+        run: npm run typecheck
+      - name: Typecheck web UI
+        run: npm --prefix web run typecheck
+      - name: Build self-hosted web console
+        run: npm run build:web
+      - name: Run unit tests & store/privacy audit
+        run: npm test

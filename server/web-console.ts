@@ -1,0 +1,1519 @@
+import type { PaseoApi } from "@getpaseo/client";
+import { existsSync, readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { networkInterfaces } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { MemoryItem, MemoryStudioSettingsValues, StorageMode } from "../shared/contracts.js";
+import { normalizeLocale, type StudioLocale } from "../shared/i18n.js";
+import {
+  canonicalProjectSlug,
+  detectSecretPattern,
+  isValidQueryStore,
+  isValidWritableStore,
+  type MemoryStore,
+  type WritableStore,
+} from "../shared/workspace-map.js";
+import { appendAuditEvent, readAuditEvents } from "./audit-log.js";
+import {
+  createTriageDraft,
+  decomposeThoughtSteps,
+  deleteTriageDraft,
+  dispatchThoughtToBot,
+  listTriageDrafts,
+  readPaseoBotsSnapshot,
+  recommendBotsForThought,
+  updateTriageDraftStatus,
+} from "./bots-bridge.js";
+import { fetchWorkspaceContext, invalidateContextCache } from "./context-builder.js";
+import { answerGuideQuestion, getGlossaryTopics } from "./glossary-qa.js";
+import { handleMemoryStore, type SettingsReader } from "./handlers.js";
+import {
+  analyzeThought,
+  buildWorkspaceInsights,
+  invalidateInsightsCache,
+  type ThoughtIntent,
+} from "./insights-engine.js";
+import {
+  deleteProjectRegistryEntry,
+  getLiveProjectRegistry,
+  resolveLiveWorkspaceScope,
+  upsertProjectRegistryEntry,
+} from "./registry-loader.js";
+import { resolveStorageProvider } from "./storage/index.js";
+import { resolvePluginDataDir } from "./usage-probe.js";
+import { renderWebConsoleHtml } from "./web-ui.js";
+
+const PLUGIN_VERSION = "1.0.0";
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+};
+
+function resolveDefaultWebDistDir(): string {
+  const candidates: string[] = [];
+  try {
+    const metaUrl =
+      typeof import.meta === "object" && import.meta !== null
+        ? (import.meta as { url?: unknown }).url
+        : undefined;
+    if (typeof metaUrl === "string" && metaUrl.startsWith("file:")) {
+      const metaDir = dirname(fileURLToPath(metaUrl));
+      candidates.push(resolve(metaDir, "web-dist"));
+      candidates.push(resolve(metaDir, "server", "web-dist"));
+      candidates.push(resolve(metaDir, "..", "server", "web-dist"));
+    }
+  } catch {
+    // ignore in CommonJS host bundle
+  }
+  try {
+    if (typeof __dirname === "string" && __dirname.length > 0) {
+      candidates.push(resolve(__dirname, "web-dist"));
+      candidates.push(resolve(__dirname, "server", "web-dist"));
+      candidates.push(resolve(__dirname, "..", "server", "web-dist"));
+    }
+  } catch {
+    // ignore if __dirname undefined
+  }
+  try {
+    candidates.push(resolve(process.cwd(), "server", "web-dist"));
+  } catch {
+    // ignore
+  }
+
+  for (const dir of candidates) {
+    try {
+      if (existsSync(join(dir, "index.html"))) {
+        return dir;
+      }
+    } catch {
+      // ignore probe failure
+    }
+  }
+  return candidates[0] ?? resolve(process.cwd(), "server", "web-dist");
+}
+
+function resolveSafeStaticFile(
+  distRoot: string,
+  rawUrlPath: string,
+): {
+  status: "ok" | "forbidden" | "not_found";
+  filePath?: string;
+  mime?: string;
+  isImmutableAsset?: boolean;
+} {
+  if (rawUrlPath.includes("\0") || rawUrlPath.includes("\\")) {
+    return { status: "forbidden" };
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawUrlPath);
+  } catch {
+    return { status: "forbidden" };
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) {
+    return { status: "forbidden" };
+  }
+  const segments = decoded.split("/").filter(Boolean);
+  if (segments.some((s) => s === "." || s === "..")) {
+    return { status: "forbidden" };
+  }
+  const relPath = segments.join("/");
+  if (!relPath) {
+    return { status: "not_found" };
+  }
+  const rootResolved = resolve(distRoot);
+  const candidate = resolve(rootResolved, relPath);
+  const sep = process.platform === "win32" ? "\\" : "/";
+  const prefix = rootResolved.endsWith(sep) ? rootResolved : `${rootResolved}${sep}`;
+  if (!candidate.startsWith(prefix)) {
+    return { status: "forbidden" };
+  }
+  const ext = extname(candidate).toLowerCase();
+  const mime = STATIC_MIME_TYPES[ext];
+  if (!mime || !existsSync(candidate)) {
+    return { status: "not_found" };
+  }
+  return {
+    status: "ok",
+    filePath: candidate,
+    mime,
+    isImmutableAsset: segments[0] === "assets",
+  };
+}
+
+export interface WebConsoleInfo {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  localUrl: string | null;
+  privateNetUrl: string | null;
+  bindAddresses: string[];
+  storageMode: StorageMode;
+  lastError: string | null;
+}
+
+export function isTailscaleCgnatIpv4(ip: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+  if (!m) return false;
+  const parts = m.slice(1).map((x) => Number(x));
+  if (parts.some((n) => n < 0 || n > 255)) return false;
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+export function findPrivateNetBindIp(): string | null {
+  try {
+    const ifaces = networkInterfaces();
+    const candidates: { name: string; ip: string }[] = [];
+    for (const [name, entries] of Object.entries(ifaces)) {
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.family === "IPv4" && !entry.internal && isTailscaleCgnatIpv4(entry.address)) {
+          candidates.push({ name, ip: entry.address });
+        }
+      }
+    }
+    if (candidates.length === 0) return null;
+    const named = candidates.find((c) => /tailscale/i.test(c.name));
+    return (named ?? candidates[0]).ip;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeRemoteIp(raw: string | undefined | null): string {
+  const trimmed = (raw ?? "").trim().split("%")[0];
+  if (trimmed.startsWith("::ffff:")) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
+export function isAllowedClientRemoteIp(
+  rawIp: string | undefined | null,
+  allowPrivateNet: boolean,
+): boolean {
+  const ip = normalizeRemoteIp(rawIp);
+  if (!ip) return false;
+  if (ip === "127.0.0.1" || ip === "::1") return true;
+  return allowPrivateNet ? isTailscaleCgnatIpv4(ip) : false;
+}
+
+export function extractHostname(hostHeader: string | undefined | null): string {
+  const raw = (hostHeader ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.startsWith("[")) {
+    const end = raw.indexOf("]");
+    return end >= 0 ? raw.slice(0, end + 1) : raw;
+  }
+  const colon = raw.lastIndexOf(":");
+  return colon > 0 ? raw.slice(0, colon) : raw;
+}
+
+export function isAllowedHostHostname(hostname: string, privateNetIp: string | null): boolean {
+  if (!hostname) return false;
+  if (
+    hostname === "127.0.0.1" ||
+    hostname === "localhost" ||
+    hostname === "[::1]" ||
+    hostname === "::1"
+  ) {
+    return true;
+  }
+  if (privateNetIp && hostname === privateNetIp.toLowerCase()) {
+    return true;
+  }
+  if (privateNetIp && hostname.endsWith(".ts.net")) {
+    return true;
+  }
+  return false;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 256 * 1024,
+): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("JSON body must be an object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function listenOnHost(server: Server, port: number, host: string): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const onErr = (err: Error) => {
+      server.off("listening", onListen);
+      reject(err);
+    };
+    const onListen = () => {
+      server.off("error", onErr);
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : port;
+      resolvePort(boundPort);
+    };
+    server.once("error", onErr);
+    server.once("listening", onListen);
+    server.listen(port, host);
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolveClose) => {
+    try {
+      server.closeAllConnections?.();
+      server.close(() => resolveClose());
+    } catch {
+      resolveClose();
+    }
+  });
+}
+
+export class MemoryWebConsoleServer {
+  private readonly getSettings: SettingsReader;
+  private servers: Server[] = [];
+  private privateNetIp: string | null = null;
+  private activePort = 6768;
+  private enabled = false;
+  private running = false;
+  private bindAddresses: string[] = [];
+  private storageMode: StorageMode = "local";
+  private lastError: string | null = null;
+  private startStopChain: Promise<void> = Promise.resolve();
+  private readonly customWebDistDir?: string;
+  private readonly customBotsConfigPath?: string;
+  private readonly customDraftsFilePath?: string;
+  private readonly customDataDir?: string;
+  private readonly customRegistryPath?: string;
+  private readonly customAuditFilePath?: string;
+  private readonly getPaseoApiDep?: () => PaseoApi | null;
+  private attachedPaseoApi: PaseoApi | null = null;
+
+  constructor(deps: {
+    getSettings: SettingsReader;
+    webDistDir?: string;
+    botsConfigPath?: string;
+    draftsFilePath?: string;
+    dataDir?: string;
+    registryPath?: string;
+    auditFilePath?: string;
+    getPaseoApi?: () => PaseoApi | null;
+  }) {
+    this.getSettings = deps.getSettings;
+    this.customWebDistDir = deps.webDistDir;
+    this.customBotsConfigPath = deps.botsConfigPath;
+    this.customDraftsFilePath = deps.draftsFilePath;
+    this.customDataDir = deps.dataDir;
+    this.customRegistryPath = deps.registryPath;
+    this.customAuditFilePath = deps.auditFilePath;
+    this.getPaseoApiDep = deps.getPaseoApi;
+  }
+
+  public attachPaseoApi(api: PaseoApi | null | undefined): void {
+    if (api) {
+      this.attachedPaseoApi = api;
+    }
+  }
+
+  private resolveLivePaseoApi(): PaseoApi | null {
+    return this.getPaseoApiDep?.() ?? this.attachedPaseoApi;
+  }
+
+  private resolveDataDir(): string {
+    return this.customDataDir ?? resolvePluginDataDir();
+  }
+
+  private resolveRegistryPath(settings: MemoryStudioSettingsValues): string | undefined {
+    return this.customRegistryPath ?? (settings.projectRegistryPath || undefined);
+  }
+
+  private resolveAuditPath(): string | undefined {
+    if (this.customAuditFilePath) return this.customAuditFilePath;
+    if (this.customDataDir) return join(this.customDataDir, "audit.jsonl");
+    return undefined;
+  }
+
+  private resolveDraftsPath(): string | undefined {
+    if (this.customDraftsFilePath) return this.customDraftsFilePath;
+    if (this.customDataDir) return join(this.customDataDir, "triage-drafts.json");
+    return undefined;
+  }
+
+  private resolveLocale(settings: MemoryStudioSettingsValues, url?: URL, body?: Record<string, unknown>): StudioLocale {
+    const queryLang = url?.searchParams.get("lang");
+    if (queryLang) return normalizeLocale(queryLang);
+    const bodyLang = typeof body?.locale === "string" ? body.locale : undefined;
+    if (bodyLang) return normalizeLocale(bodyLang);
+    return normalizeLocale(settings.locale);
+  }
+
+  public getInfo(): WebConsoleInfo {
+    const localBound = this.bindAddresses.includes("127.0.0.1");
+    const privIp = this.bindAddresses.find((ip) => ip !== "127.0.0.1") ?? null;
+    return {
+      enabled: this.enabled,
+      running: this.running,
+      port: this.activePort,
+      localUrl: this.running && localBound ? `http://127.0.0.1:${this.activePort}/` : null,
+      privateNetUrl: this.running && privIp ? `http://${privIp}:${this.activePort}/` : null,
+      bindAddresses: [...this.bindAddresses],
+      storageMode: this.storageMode,
+      lastError: this.lastError,
+    };
+  }
+
+  public async applySettings(settings: MemoryStudioSettingsValues): Promise<WebConsoleInfo> {
+    this.startStopChain = this.startStopChain.then(() => this.reconcile(settings)).catch(() => {});
+    await this.startStopChain;
+    return this.getInfo();
+  }
+
+  public async stop(): Promise<void> {
+    this.startStopChain = this.startStopChain
+      .then(async () => {
+        await this.stopListeners();
+      })
+      .catch(() => {});
+    await this.startStopChain;
+  }
+
+  private async stopListeners(): Promise<void> {
+    const active = this.servers;
+    this.servers = [];
+    this.running = false;
+    this.bindAddresses = [];
+    if (active.length > 0) {
+      await Promise.all(active.map((s) => closeServer(s)));
+    }
+  }
+
+  private async reconcile(settings: MemoryStudioSettingsValues): Promise<void> {
+    this.enabled = settings.webConsoleEnabled;
+    this.storageMode = settings.storageMode;
+    if (!settings.webConsoleEnabled) {
+      await this.stopListeners();
+      this.lastError = null;
+      return;
+    }
+
+    const desiredPrivateIp = settings.webConsoleBindPrivateNet ? findPrivateNetBindIp() : null;
+    const desiredAddrs =
+      desiredPrivateIp && desiredPrivateIp !== "127.0.0.1"
+        ? ["127.0.0.1", desiredPrivateIp]
+        : ["127.0.0.1"];
+
+    if (
+      this.running &&
+      this.activePort === settings.webConsolePort &&
+      JSON.stringify(this.bindAddresses) === JSON.stringify(desiredAddrs)
+    ) {
+      return;
+    }
+
+    await this.stopListeners();
+
+    this.activePort = settings.webConsolePort;
+    this.privateNetIp = desiredPrivateIp;
+    this.lastError = null;
+    const bound: string[] = [];
+    const errs: string[] = [];
+    let resolvedPort = settings.webConsolePort;
+
+    for (const host of desiredAddrs) {
+      let srv = createServer((req, res) => {
+        void this.handleRequest(req, res);
+      });
+      try {
+        resolvedPort = await listenOnHost(srv, resolvedPort, host);
+        this.servers.push(srv);
+        bound.push(host);
+      } catch (err) {
+        await closeServer(srv);
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EADDRINUSE") {
+          await new Promise((r) => setTimeout(r, 250));
+          srv = createServer((req, res) => {
+            void this.handleRequest(req, res);
+          });
+          try {
+            resolvedPort = await listenOnHost(srv, resolvedPort, host);
+            this.servers.push(srv);
+            bound.push(host);
+            continue;
+          } catch (retryErr) {
+            await closeServer(srv);
+            errs.push(`${host}: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`);
+            continue;
+          }
+        }
+        errs.push(`${host}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    this.activePort = resolvedPort;
+    this.bindAddresses = bound;
+    this.running = bound.length > 0;
+    this.lastError = errs.length > 0 ? errs.join("; ") : null;
+
+    if (this.running) {
+      console.log(
+        `[memory-studio] Web Console listening on ${bound.map((h) => `http://${h}:${this.activePort}/`).join(", ")}`,
+      );
+    } else {
+      console.warn("[memory-studio] Web Console failed to bind:", this.lastError);
+    }
+  }
+
+  public async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const settings = await this.getSettings();
+      this.storageMode = settings.storageMode;
+      const allowPrivate = settings.webConsoleBindPrivateNet;
+
+      const remoteAddr = req.socket?.remoteAddress;
+      if (!isAllowedClientRemoteIp(remoteAddr, allowPrivate)) {
+        sendJson(res, 403, { error: "Forbidden: local loopback or enabled private network only" });
+        return;
+      }
+
+      const reqHost = extractHostname(req.headers.host);
+      if (!isAllowedHostHostname(reqHost, allowPrivate ? this.privateNetIp : null)) {
+        sendJson(res, 403, { error: "Forbidden: invalid Host header" });
+        return;
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
+      const url = new URL(req.url ?? "/", `http://${reqHost}:${this.activePort}`);
+      const pathname = url.pathname;
+
+      if (method !== "GET" && method !== "HEAD" && pathname.startsWith("/api/")) {
+        if (req.headers["x-memory-studio"] !== "1") {
+          sendJson(res, 403, { error: "Missing X-Memory-Studio security header" });
+          return;
+        }
+        const origin = req.headers.origin;
+        if (origin) {
+          try {
+            const originHost = new URL(origin).hostname.toLowerCase();
+            if (!isAllowedHostHostname(originHost, allowPrivate ? this.privateNetIp : null)) {
+              sendJson(res, 403, { error: "Forbidden cross-origin mutation" });
+              return;
+            }
+          } catch {
+            sendJson(res, 403, { error: "Invalid Origin header" });
+            return;
+          }
+        }
+      }
+
+      if (method === "GET" && !pathname.startsWith("/api/")) {
+        const rawReqUrl = req.url ?? "/";
+        if (/(?:\.\.|%2e%2e|\\|%5c|\0)/i.test(rawReqUrl)) {
+          sendJson(res, 403, { error: "Forbidden path" });
+          return;
+        }
+        const distRoot = resolve(this.customWebDistDir ?? resolveDefaultWebDistDir());
+        const distIndex = join(distRoot, "index.html");
+
+        if (pathname === "/" || pathname === "/index.html") {
+          if (existsSync(distIndex)) {
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "X-Content-Type-Options": "nosniff",
+            });
+            res.end(readFileSync(distIndex));
+            return;
+          }
+          const info = this.getInfo();
+          const html = renderWebConsoleHtml({
+            localUrl: info.localUrl,
+            privateNetUrl: info.privateNetUrl,
+            storageMode: settings.storageMode,
+            version: PLUGIN_VERSION,
+          });
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end(html);
+          return;
+        }
+
+        if (
+          pathname.startsWith("/assets/") ||
+          pathname === "/favicon.svg" ||
+          pathname === "/favicon.ico"
+        ) {
+          const resolved = resolveSafeStaticFile(distRoot, pathname);
+          if (resolved.status === "forbidden") {
+            sendJson(res, 403, { error: "Forbidden path" });
+            return;
+          }
+          if (resolved.status === "ok" && resolved.filePath && resolved.mime) {
+            res.writeHead(200, {
+              "Content-Type": resolved.mime,
+              "Cache-Control": resolved.isImmutableAsset
+                ? "public, max-age=31536000, immutable"
+                : "no-store",
+              "Referrer-Policy": "no-referrer",
+              "X-Content-Type-Options": "nosniff",
+            });
+            res.end(readFileSync(resolved.filePath));
+            return;
+          }
+          sendJson(res, 404, { error: "Static asset not found" });
+          return;
+        }
+      }
+
+      const dataDir = this.resolveDataDir();
+      const registryPath = this.resolveRegistryPath(settings);
+      const auditPath = this.resolveAuditPath();
+      const draftsPath = this.resolveDraftsPath();
+      const provider = await resolveStorageProvider(settings, { dataDir });
+
+      if (method === "GET" && pathname === "/api/status") {
+        const health = await provider.getHealth(Math.max(settings.injectTimeoutMs, 3500));
+        sendJson(res, 200, {
+          health: {
+            ok: health.ok,
+            storageMode: health.storageMode,
+            version: health.version,
+            status: health.status,
+            totalMemories: health.totalMemories,
+            databaseSizeMb: health.databaseSizeMb,
+            consolidationRunning: health.consolidationRunning,
+            nextWeekly: health.nextWeekly,
+            latencyMs: health.latencyMs,
+            error: health.error,
+          },
+          webInfo: this.getInfo(),
+          locale: settings.locale,
+          botsEnabled: settings.enableBotsIntegration,
+          pluginVersion: PLUGIN_VERSION,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/registry") {
+        const { registry, sourceLabel } = getLiveProjectRegistry({ filePath: registryPath });
+        sendJson(res, 200, { registry, registrySource: sourceLabel });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/projects") {
+        const { registry, sourceLabel } = getLiveProjectRegistry({ filePath: registryPath });
+        sendJson(res, 200, { projects: registry.projects, registrySource: sourceLabel });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/projects") {
+        const body = await readJsonBody(req);
+        const label = typeof body.label === "string" ? body.label.trim() : "";
+        const slugRaw = typeof body.projectSlug === "string" ? body.projectSlug.trim() : "";
+        if (!label && !slugRaw) {
+          sendJson(res, 400, { error: "Project name or slug is required" });
+          return;
+        }
+        const pathPatterns = Array.isArray(body.pathPatterns)
+          ? body.pathPatterns.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : typeof body.workspacePath === "string" && body.workspacePath.trim()
+            ? [body.workspacePath.trim()]
+            : [];
+        const legacyTags = Array.isArray(body.legacyTags)
+          ? body.legacyTags.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : "work";
+
+        const saved = upsertProjectRegistryEntry(
+          {
+            projectSlug: slugRaw || canonicalProjectSlug(label),
+            label: label || slugRaw,
+            store,
+            pathPatterns,
+            legacyTags,
+          },
+          { filePath: registryPath },
+        );
+        invalidateContextCache();
+        invalidateInsightsCache();
+        sendJson(res, 200, { ok: true, entry: saved.entry, registry: saved.registry });
+        return;
+      }
+
+      const projDeleteMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
+      if (method === "DELETE" && projDeleteMatch) {
+        const targetSlug = decodeURIComponent(projDeleteMatch[1]);
+        const resDel = deleteProjectRegistryEntry(targetSlug, { filePath: registryPath });
+        if (!resDel.removed) {
+          sendJson(res, 404, { error: "Project not found" });
+          return;
+        }
+        invalidateContextCache();
+        invalidateInsightsCache();
+        sendJson(res, 200, { ok: true, registry: resDel.registry });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/resolve-cwd") {
+        const body = await readJsonBody(req);
+        const cwd = typeof body.cwd === "string" ? body.cwd : "";
+        const resolved = resolveLiveWorkspaceScope(cwd, { filePath: registryPath });
+        sendJson(res, 200, resolved);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/analyze-thought") {
+        const body = await readJsonBody(req);
+        const locale = this.resolveLocale(settings, url, body);
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text) {
+          sendJson(res, 400, { error: "Please enter text to analyze" });
+          return;
+        }
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const analysis = analyzeThought(text, registry, locale);
+        const steps = decomposeThoughtSteps(text);
+        const botsSnapshot = readPaseoBotsSnapshot({
+          enabled: settings.enableBotsIntegration,
+          customPath: this.customBotsConfigPath,
+        });
+        const botRecommendation = recommendBotsForThought(analysis, botsSnapshot, locale);
+        sendJson(res, 200, { analysis, steps, botRecommendation });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/bots") {
+        const snap = readPaseoBotsSnapshot({
+          enabled: settings.enableBotsIntegration,
+          customPath: this.customBotsConfigPath,
+        });
+        sendJson(res, 200, {
+          enabled: snap.enabled,
+          available: snap.available,
+          teamName: snap.teamName,
+          leadId: snap.leadId,
+          paseoConnected: Boolean(this.resolveLivePaseoApi()),
+          bots: snap.bots.map((b) => ({
+            id: b.id,
+            name: b.name,
+            title: b.title,
+            description: b.description,
+            provider: b.provider,
+            model: b.model,
+            pinned: b.pinned,
+            contactBots: b.contactBots,
+            chatWorkspace: b.chatWorkspace,
+          })),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/drafts") {
+        const drafts = listTriageDrafts(draftsPath);
+        sendJson(res, 200, { drafts });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/drafts") {
+        const body = await readJsonBody(req);
+        const locale = this.resolveLocale(settings, url, body);
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text) {
+          sendJson(res, 400, { error: "Draft content cannot be empty" });
+          return;
+        }
+        const secretHit = detectSecretPattern(text);
+        if (secretHit) {
+          sendJson(res, 400, { error: `Secret blocked in draft (${secretHit}); redact first` });
+          return;
+        }
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const analysis = analyzeThought(text, registry, locale);
+        const steps = Array.isArray(body.steps)
+          ? body.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          : decomposeThoughtSteps(text);
+        const intentRaw = typeof body.intent === "string" ? body.intent : analysis.intent;
+        const intent: ThoughtIntent =
+          intentRaw === "habit" ||
+          intentRaw === "mistake" ||
+          intentRaw === "baseline" ||
+          intentRaw === "progress"
+            ? intentRaw
+            : "todo";
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : analysis.store;
+        const snap = readPaseoBotsSnapshot({
+          enabled: settings.enableBotsIntegration,
+          customPath: this.customBotsConfigPath,
+        });
+        const targetBotId = typeof body.targetBotId === "string" ? body.targetBotId : null;
+        const targetBot = targetBotId ? snap.bots.find((b) => b.id === targetBotId) ?? null : null;
+
+        const draft = createTriageDraft(
+          {
+            text,
+            projectSlug:
+              typeof body.projectSlug === "string" && body.projectSlug.trim()
+                ? body.projectSlug.trim()
+                : analysis.projectSlug,
+            projectLabel:
+              typeof body.projectLabel === "string" && body.projectLabel.trim()
+                ? body.projectLabel.trim()
+                : analysis.projectTitle,
+            store,
+            intent,
+            steps,
+            targetBotId: targetBot?.id ?? targetBotId,
+            targetBotName:
+              targetBot?.name ??
+              (typeof body.targetBotName === "string" ? body.targetBotName : null),
+            extraNote: typeof body.extraNote === "string" ? body.extraNote : "",
+          },
+          draftsPath,
+        );
+
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "triage-draft",
+            store,
+            projectSlug: draft.projectSlug,
+            status: "ok",
+            detail: `Staged draft #${draft.id.slice(0, 10)}`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, { ok: true, draft });
+        return;
+      }
+
+      const draftDeleteMatch = /^\/api\/drafts\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (method === "DELETE" && draftDeleteMatch) {
+        const deleted = deleteTriageDraft(draftDeleteMatch[1], draftsPath);
+        if (!deleted) {
+          sendJson(res, 404, { error: "Draft not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/bots/dispatch") {
+        const body = await readJsonBody(req);
+        const locale = this.resolveLocale(settings, url, body);
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text) {
+          sendJson(res, 400, { error: "Dispatch text cannot be empty" });
+          return;
+        }
+        const mode = body.mode === "draft" ? "draft" : "direct";
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const analysis = analyzeThought(text, registry, locale);
+        const steps = Array.isArray(body.steps)
+          ? body.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          : decomposeThoughtSteps(text);
+        const snap = readPaseoBotsSnapshot({
+          enabled: settings.enableBotsIntegration,
+          customPath: this.customBotsConfigPath,
+        });
+        const rec = recommendBotsForThought(analysis, snap, locale);
+
+        const requestedBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+        const targetBot =
+          (requestedBotId ? snap.bots.find((b) => b.id === requestedBotId) : null) ??
+          rec.primaryBot;
+
+        const projectSlug =
+          typeof body.projectSlug === "string" && body.projectSlug.trim()
+            ? body.projectSlug.trim()
+            : analysis.projectSlug;
+        const matchedProj = projectSlug
+          ? registry.projects.find((p) => p.projectSlug === projectSlug) ?? null
+          : null;
+        const projectLabel = matchedProj?.label ?? analysis.projectTitle;
+        const store =
+          matchedProj?.store ??
+          (typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : analysis.store);
+        const intentRaw = typeof body.intent === "string" ? body.intent : analysis.intent;
+        const intent: ThoughtIntent =
+          intentRaw === "habit" ||
+          intentRaw === "mistake" ||
+          intentRaw === "baseline" ||
+          intentRaw === "progress"
+            ? intentRaw
+            : "todo";
+        const draftId = typeof body.draftId === "string" ? body.draftId.trim() : "";
+        const extraNote = typeof body.extraNote === "string" ? body.extraNote.trim() : "";
+
+        if (mode === "draft") {
+          const secretHit = detectSecretPattern(text);
+          if (secretHit) {
+            sendJson(res, 400, { error: `Secret blocked (${secretHit}); redact first` });
+            return;
+          }
+          const draft = createTriageDraft(
+            {
+              text,
+              projectSlug,
+              projectLabel,
+              store,
+              intent,
+              steps,
+              targetBotId: targetBot?.id ?? null,
+              targetBotName: targetBot?.name ?? null,
+              extraNote,
+            },
+            draftsPath,
+          );
+          appendAuditEvent(
+            {
+              source: "paseo-web",
+              action: "triage-draft",
+              store,
+              projectSlug,
+              status: "ok",
+              detail: `Staged draft (${targetBot?.name ?? "unassigned"})`,
+            },
+            auditPath,
+          );
+          sendJson(res, 200, { ok: true, mode: "draft", draft });
+          return;
+        }
+
+        if (!settings.enableBotsIntegration) {
+          sendJson(res, 403, {
+            error: "Paseo Bots integration is disabled in settings. Enable it or save to Drafts.",
+            canStageDraft: true,
+          });
+          return;
+        }
+
+        if (!targetBot) {
+          sendJson(res, 404, {
+            error: "No active Paseo Bot found. Verify paseo-bots is configured or save to Drafts.",
+            canStageDraft: true,
+          });
+          return;
+        }
+
+        const result = await dispatchThoughtToBot({
+          paseo: this.resolveLivePaseoApi(),
+          bot: targetBot,
+          teamInstructions: snap.teamInstructions,
+          text,
+          registry,
+          projectSlug,
+          projectLabel,
+          store,
+          intent,
+          steps,
+          extraNote,
+          locale,
+        });
+
+        if (!result.ok) {
+          sendJson(res, result.canStageDraft ? 503 : 400, {
+            error: result.error,
+            canStageDraft: Boolean(result.canStageDraft),
+          });
+          return;
+        }
+
+        let updatedDraft = draftId
+          ? updateTriageDraftStatus(
+              draftId,
+              {
+                status: "dispatched",
+                dispatchedAgentId: result.agentId ?? null,
+                targetBotId: targetBot.id,
+                targetBotName: targetBot.name,
+              },
+              draftsPath,
+            )
+          : null;
+        if (!updatedDraft) {
+          updatedDraft = createTriageDraft(
+            {
+              text,
+              projectSlug,
+              projectLabel,
+              store,
+              intent,
+              steps,
+              targetBotId: targetBot.id,
+              targetBotName: targetBot.name,
+              extraNote,
+              status: "dispatched",
+              dispatchedAgentId: result.agentId ?? null,
+            },
+            draftsPath,
+          );
+        }
+
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "bot-dispatch",
+            store,
+            projectSlug,
+            status: "ok",
+            detail: `Dispatched to ${targetBot.name} (#${result.agentId?.slice(0, 8) ?? "?"})`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          mode: "direct",
+          agentId: result.agentId,
+          workspaceId: result.workspaceId,
+          botId: targetBot.id,
+          botName: targetBot.name,
+          title: result.title,
+          draft: updatedDraft,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/glossary") {
+        const locale = this.resolveLocale(settings, url);
+        sendJson(res, 200, { topics: getGlossaryTopics(locale), locale });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/ask-guide") {
+        const body = await readJsonBody(req);
+        const locale = this.resolveLocale(settings, url, body);
+        const question = typeof body.question === "string" ? body.question.trim() : "";
+        const topicId = typeof body.topicId === "string" ? body.topicId.trim() : undefined;
+        if (!question && !topicId) {
+          sendJson(res, 400, { error: "Question or topicId is required" });
+          return;
+        }
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const botsSnapshot = readPaseoBotsSnapshot({
+          enabled: settings.enableBotsIntegration,
+          customPath: this.customBotsConfigPath,
+        });
+        const totalMemories =
+          typeof body.totalMemories === "number" ? body.totalMemories : null;
+        const result = answerGuideQuestion({
+          question: question || topicId || "",
+          topicId,
+          registry,
+          botsSnapshot,
+          totalMemories,
+          locale,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit") {
+        const limit = Number(url.searchParams.get("limit") || "60");
+        const source = url.searchParams.get("source") || "all";
+        const action = url.searchParams.get("action") || "all";
+        const events = readAuditEvents({
+          limit: Number.isFinite(limit) ? limit : 60,
+          source,
+          action,
+          auditFilePath: auditPath,
+        });
+        sendJson(res, 200, { events });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/insights") {
+        const locale = this.resolveLocale(settings, url);
+        const refresh = url.searchParams.get("refresh") === "1";
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const auditEvents = readAuditEvents({ limit: 200, auditFilePath: auditPath });
+        const insights = await buildWorkspaceInsights({
+          provider,
+          registry,
+          auditEvents,
+          bypassCache: refresh,
+          locale,
+        });
+        sendJson(res, 200, insights);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/project-preview") {
+        const locale = this.resolveLocale(settings, url);
+        const slugParam = url.searchParams.get("slug")?.trim() ?? "";
+        const cwdParam = url.searchParams.get("cwd")?.trim() ?? "";
+        const queryParam = url.searchParams.get("query")?.trim() || undefined;
+        const refresh = url.searchParams.get("refresh") === "1";
+        const { registry } = getLiveProjectRegistry({ filePath: registryPath });
+        const matchedProj = slugParam
+          ? registry.projects.find(
+              (p) =>
+                p.projectSlug.toLowerCase() === slugParam.toLowerCase() ||
+                canonicalProjectSlug(p.projectSlug).toLowerCase() ===
+                  canonicalProjectSlug(slugParam).toLowerCase(),
+            )
+          : undefined;
+        const targetCwd = matchedProj?.pathPatterns[0] ?? cwdParam ?? slugParam;
+        if (!targetCwd) {
+          sendJson(res, 400, { error: "Provide a valid project slug or cwd" });
+          return;
+        }
+        const bundle = await fetchWorkspaceContext({
+          provider,
+          cwd: targetCwd,
+          query: queryParam,
+          maxInjectChars: settings.maxInjectChars,
+          timeoutMs: 7000,
+          bypassCache: refresh,
+          registryPath,
+          locale,
+        });
+        sendJson(res, 200, {
+          projectSlug: matchedProj?.projectSlug ?? canonicalProjectSlug(targetCwd),
+          projectLabel: matchedProj?.label ?? targetCwd,
+          bundle,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/mistakes") {
+        const storeParam = url.searchParams.get("store");
+        const targetStore: MemoryStore = isValidQueryStore(storeParam) ? storeParam!.toLowerCase() : "all";
+        const itemsRaw = await provider.searchByTags({
+          tags: ["mistake-note", "mistake"],
+          matchAll: false,
+          store: targetStore,
+          limit: 30,
+          timeoutMs: 8000,
+        });
+        const dedup = new Map<string, MemoryItem>();
+        for (const item of itemsRaw) {
+          dedup.set(item.contentHash, item);
+        }
+        const items = [...dedup.values()].sort((a, b) => {
+          const ta = Date.parse(b.updatedAtIso ?? b.createdAtIso ?? "") || 0;
+          const tb = Date.parse(a.updatedAtIso ?? a.createdAtIso ?? "") || 0;
+          return ta - tb;
+        });
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/notes") {
+        const statusQuery = url.searchParams.get("status");
+        const storeParam = url.searchParams.get("store");
+        const targetStore: MemoryStore = isValidQueryStore(storeParam) ? storeParam!.toLowerCase() : "all";
+        const tags =
+          statusQuery === "all"
+            ? ["pending-note"]
+            : ["pending-note", statusQuery === "done" ? "status:done" : "status:open"];
+        const page = await provider.listMemoriesPage({
+          store: targetStore,
+          tags,
+          tagMatch: "all",
+          pageSize: 50,
+          timeoutMs: 6000,
+        });
+        sendJson(res, 200, { items: page.items, total: page.total });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/notes") {
+        const body = await readJsonBody(req);
+        const content = typeof body.content === "string" ? body.content.trim() : "";
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : "default";
+        const slug = typeof body.projectSlug === "string" ? body.projectSlug.trim() : "";
+        const extraTags = Array.isArray(body.extraTags)
+          ? body.extraTags.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        if (!content) {
+          sendJson(res, 400, { error: "Todo content cannot be empty" });
+          return;
+        }
+        const tags = Array.from(
+          new Set([
+            "pending-note",
+            "status:open",
+            ...(slug ? [`project:${slug}`, slug] : []),
+            ...extraTags,
+          ]),
+        );
+        const result = await handleMemoryStore(
+          {
+            content,
+            store,
+            memoryType: "pending_note",
+            tags,
+            kind: "note",
+          },
+          this.getSettings,
+          "paseo-web",
+          { dataDir, registryPath },
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.message });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const noteToggleMatch = /^\/api\/notes\/([a-zA-Z0-9_-]+)\/toggle$/.exec(pathname);
+      if (method === "POST" && noteToggleMatch) {
+        const contentHash = noteToggleMatch[1];
+        const body = await readJsonBody(req);
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : undefined;
+        const targetStatus = body.targetStatus === "open" ? "open" : "done";
+        const existing = await provider.getMemoryByHash({ contentHash, store: store ?? "all" });
+        if (!existing) {
+          sendJson(res, 404, { error: "Todo item not found" });
+          return;
+        }
+        const resolvedStore =
+          existing.store && isValidWritableStore(existing.store)
+            ? existing.store
+            : store ?? "default";
+        const nextTags = Array.from(
+          new Set([
+            ...existing.tags.filter((tag) => !/^status:(open|done)$/i.test(tag)),
+            "pending-note",
+            targetStatus === "done" ? "status:done" : "status:open",
+          ]),
+        );
+        const result = await provider.updateMemory({
+          contentHash,
+          content: existing.content,
+          store: resolvedStore,
+          tags: nextTags,
+          memoryType: existing.memoryType ?? "pending_note",
+        });
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.message });
+          return;
+        }
+        invalidateContextCache();
+        invalidateInsightsCache();
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "note-toggle",
+            store: resolvedStore,
+            status: "ok",
+            detail: `Toggled #${contentHash.slice(0, 8)} to status:${targetStatus}`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/preferences") {
+        const items = await provider.searchByTags({
+          tags: ["user-preference", "user_preference", "preference"],
+          matchAll: false,
+          store: "global",
+          limit: 40,
+          timeoutMs: 5000,
+        });
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/preferences") {
+        const body = await readJsonBody(req);
+        const content = typeof body.content === "string" ? body.content.trim() : "";
+        if (!content) {
+          sendJson(res, 400, { error: "Preference content cannot be empty" });
+          return;
+        }
+        const result = await handleMemoryStore(
+          {
+            content,
+            store: "global",
+            memoryType: "user_preference",
+            tags: ["user-preference", "global"],
+            kind: "preference",
+          },
+          this.getSettings,
+          "paseo-web",
+          { dataDir, registryPath },
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.message });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/search") {
+        const body = await readJsonBody(req);
+        const store: MemoryStore =
+          typeof body.store === "string" && isValidQueryStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : "all";
+        const limit = typeof body.limit === "number" ? Math.min(Math.max(body.limit, 1), 50) : 25;
+        const mode = body.mode === "tags" ? "tags" : "semantic";
+        const query = typeof body.query === "string" ? body.query.trim() : "";
+        const tags = Array.isArray(body.tags)
+          ? body.tags.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+
+        let items;
+        if (mode === "tags" && tags.length > 0) {
+          items = await provider.searchByTags({
+            tags,
+            matchAll: Boolean(body.matchAll),
+            store,
+            limit,
+            timeoutMs: 5000,
+          });
+        } else if (query) {
+          items = await provider.searchSemantic({
+            query,
+            store,
+            nResults: limit,
+            timeoutMs: 5000,
+          });
+        } else {
+          items = await provider.listRecentMemories({
+            store,
+            limit,
+            timeoutMs: 5000,
+          });
+        }
+        sendJson(res, 200, { items, total: items.length, store });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/memories") {
+        const body = await readJsonBody(req);
+        const content = typeof body.content === "string" ? body.content.trim() : "";
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store.trim().toLowerCase()
+            : "default";
+        const kindRaw = typeof body.kind === "string" ? body.kind : "memory";
+        const kind =
+          kindRaw === "mistake" ||
+          kindRaw === "handoff" ||
+          kindRaw === "note" ||
+          kindRaw === "preference"
+            ? kindRaw
+            : "memory";
+        const tags = Array.isArray(body.tags)
+          ? body.tags.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        if (!content) {
+          sendJson(res, 400, { error: "Content cannot be empty" });
+          return;
+        }
+        const bodyMemoryType =
+          typeof body.memoryType === "string" ? body.memoryType.trim() : "";
+        const memoryType =
+          bodyMemoryType === "milestone"
+            ? "milestone"
+            : kind === "memory" && tags.some((tag) => tag.toLowerCase() === "canonical")
+              ? "service_baseline"
+              : kind === "memory" && tags.some((tag) => tag.toLowerCase() === "milestone")
+                ? "milestone"
+                : kind === "mistake"
+                  ? "mistake"
+                  : kind === "handoff"
+                    ? "handoff"
+                    : kind === "note"
+                      ? "pending_note"
+                      : kind === "preference"
+                        ? "user_preference"
+                        : "decision";
+        const result = await handleMemoryStore(
+          { content, store, memoryType, tags, kind },
+          this.getSettings,
+          "paseo-web",
+          { dataDir, registryPath },
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.message });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/candidates") {
+        const storeParam = url.searchParams.get("store");
+        const store =
+          typeof storeParam === "string" && isValidWritableStore(storeParam)
+            ? storeParam.trim().toLowerCase()
+            : "default";
+        const minAge = Number(url.searchParams.get("minAgeDays") ?? "14");
+        const limit = Number(url.searchParams.get("limit") ?? "15");
+        const batch = Number(url.searchParams.get("batch") ?? "1");
+        const order = url.searchParams.get("order") === "newest" ? "newest" : "oldest";
+        const resCand = await provider.listConsolidationCandidates({
+          store,
+          minAgeDays: Number.isFinite(minAge) ? Math.max(0, Math.min(365, minAge)) : 14,
+          limit: Number.isFinite(limit) ? Math.max(1, Math.min(20, limit)) : 15,
+          batch: Number.isFinite(batch) ? Math.max(1, Math.trunc(batch)) : 1,
+          order,
+          timeoutMs: 15000,
+        });
+        sendJson(res, 200, { ...resCand, store });
+        return;
+      }
+
+      const archiveMatch = /^\/api\/memories\/([a-zA-Z0-9_-]+)\/archive$/.exec(pathname);
+      if (method === "POST" && archiveMatch) {
+        const contentHash = archiveMatch[1];
+        const body = await readJsonBody(req);
+        if (
+          body.confirm !== true ||
+          typeof body.store !== "string" ||
+          !isValidWritableStore(body.store)
+        ) {
+          sendJson(res, 400, { error: "Both valid store and confirm=true are required to archive" });
+          return;
+        }
+        const targetStore = body.store.trim().toLowerCase();
+        const resArch = await provider.archiveMemory({
+          contentHash,
+          store: targetStore,
+          timeoutMs: 5000,
+        });
+        if (!resArch.ok) {
+          sendJson(res, 400, { error: resArch.message });
+          return;
+        }
+        invalidateContextCache();
+        invalidateInsightsCache();
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "archive",
+            store: targetStore,
+            status: "ok",
+            detail: `Archived #${contentHash.slice(0, 8)} via Web Console`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, resArch);
+        return;
+      }
+
+      const promoteMatch = /^\/api\/memories\/([a-zA-Z0-9_-]+)\/promote$/.exec(pathname);
+      if (method === "POST" && promoteMatch) {
+        const contentHash = promoteMatch[1];
+        const body = await readJsonBody(req);
+        const sourceStore =
+          typeof body.sourceStore === "string" && isValidWritableStore(body.sourceStore)
+            ? body.sourceStore.trim().toLowerCase()
+            : "default";
+        const targetStore =
+          typeof body.targetStore === "string" && isValidWritableStore(body.targetStore)
+            ? body.targetStore.trim().toLowerCase()
+            : "work";
+        const existing = await provider.getMemoryByHash({ contentHash, store: sourceStore });
+        if (!existing) {
+          sendJson(res, 404, { error: "Source memory not found" });
+          return;
+        }
+        const projectTags = existing.tags.filter((tag) => /^project:/i.test(tag));
+        const promotedContent = existing.content.includes("[PROMOTED CANONICAL")
+          ? existing.content
+          : `[PROMOTED CANONICAL | from #${contentHash.slice(0, 8)}]\n${existing.content}`;
+        const nextTags = Array.from(
+          new Set([
+            ...projectTags,
+            "canonical",
+            "promoted",
+            `domain:${targetStore}`,
+            "agent:paseo",
+          ]),
+        );
+        const stored = await handleMemoryStore(
+          {
+            content: promotedContent,
+            store: targetStore,
+            memoryType: "service_baseline",
+            tags: nextTags,
+            kind: "memory",
+          },
+          this.getSettings,
+          "paseo-web",
+          { dataDir, registryPath },
+        );
+        if (!stored.ok) {
+          sendJson(res, 400, { error: stored.message });
+          return;
+        }
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "promote",
+            store: targetStore,
+            status: "ok",
+            detail: `Promoted #${contentHash.slice(0, 8)} to canonical #${stored.contentHash?.slice(0, 8) ?? "?"}`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, stored);
+        return;
+      }
+
+      sendJson(res, 404, { error: "Endpoint not found" });
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : "Internal server error",
+      });
+    }
+  }
+}

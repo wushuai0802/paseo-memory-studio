@@ -1,0 +1,95 @@
+# Memory Studio for Paseo
+
+Open-source, privacy-first shared memory, zero-token context guard, two-mode session relay handoff, and visual Memory Studio console plugin for [Paseo](https://paseo.sh).
+
+## Architecture Overview
+
+```text
++-------------------------------------------------------------------+
+|  Paseo App / Agent Runtime                                        |
+|  +- client/            React Native UI (Timeline, Pill, Panel)    |
+|  +- index.client.tsx   Context Guard polling & Handoff triggers   |
++---------------------------------+---------------------------------+
+                                  | Paseo RPC & Subscriptions
++---------------------------------v---------------------------------+
+|  index.server.ts & server/                                        |
+|  +- context-builder.ts      Scope detection & prompt injection    |
+|  +- context-guard.ts        Zero-token threshold evaluation       |
+|  +- handoff-orchestrator.ts Fast Extract (0-token) & Clean Relay  |
+|  +- web-console.ts          Local HTTP UI (127.0.0.1 default)     |
+|  +- storage/                                                      |
+|     +- local-store.ts       Zero-config SQLite WAL + JSON fallback|
+|     +- self-hosted-store.ts HTTP adapter for mcp-memory-service   |
+|     +- cloud-store.ts       Reserved interface stub (offline v1)  |
++---------------------------------+---------------------------------+
+                                  |
+                        +---------v---------+
+                        | server/web-dist/  |  Self-hosted React 19
+                        | React Flow + RRP  |  + Tailwind v4 console
+                        +-------------------+
+```
+
+## Features
+
+- **Zero-Config Local Storage (`local`)**: Works immediately out of the box with Node's native `node:sqlite` WAL database inside `$PASEO_HOME/plugin-data/memory-studio/` and falls back automatically to atomic JSON (`memory-store.json`) if SQLite is unavailable.
+- **Self-Hosted HTTP Backend (`self-hosted`)**: Connects seamlessly to your own [`mcp-memory-service`](https://github.com/doobidoo/mcp-memory-service) deployment via configurable endpoint, bearer token / API key, and timeout settings.
+- **Extensible Cloud Interface (`cloud` stub)**: Clean `MemoryStorageProvider` contract in [`server/storage/types.ts`](server/storage/types.ts) ready for future managed cloud sync backends (`cloud-store.ts` performs zero network calls in v1.0.0).
+- **Workspace & Store Routing**: Separates memories into `work`, `personal`, `global`, `default`, or any lowercase custom store registered in `project-registry.json`, with `slot:<project>:master` canonical baseline pointers.
+- **Zero-Token Context Guard & Session Relay**: Monitors context fill ratio, compaction cycles, and turns; offers **Fast Extract** (local log parse + secret redaction + handoff markdown archive + fresh session spawn) and **Clean Relay** modes.
+- **Self-Hosted Web Studio Console**: Interactive React Flow mindmap brain-dump router, workspace context preview & todo toggling, structured `Wrong -> Right` pitfall archive, consolidation cleanup (protecting `canonical`, `mistake-note`, `pending-note`, `user-preference`, and `slot:*` records), workspace path breaker testing, and redacted audit log inspection.
+- **Bilingual (`en` / `zh-CN`)**: English default UI, schema descriptions, glossary QA, and documentation with complete Simplified Chinese localization.
+
+## Repository Layout
+
+| Path | Role |
+| --- | --- |
+| `paseo-plugin.json` | Paseo plugin manifest (`id: "memory-studio"`, bilingual translations) |
+| `OVERVIEW.md` / `OVERVIEW.zh-CN.md` | Paseo Plugin Registry descriptions (EN default + zh-CN) |
+| `shared/` | Shared registry defaults, workspace path/secret guards, Zod contracts, i18n dictionary |
+| `server/storage/` | Pluggable `MemoryStorageProvider` implementations (`local`, `self-hosted`, `cloud` stub) |
+| `server/` | Context builder, context guard, handoff orchestrator, insights, glossary QA, HTTP server |
+| `client/` | Strict React Native UI primitives (sidebar panel, timeline card, modal, footer pill, settings) |
+| `web/` | Vite + React 19 + Tailwind v4 + React Flow source for the self-hosted Web Console |
+| `server/web-dist/` | Prebuilt static assets served locally (zero external CDN requests) |
+| `tests/` | Node test suite and privacy/store compliance audits |
+
+## Development & Verification
+
+Prerequisites: Node.js `>= 22.0.0` (Node `24+` recommended for built-in `node:sqlite`) and npm.
+
+```bash
+# Install root and web UI dependencies
+npm install
+npm --prefix web install
+
+# Typecheck plugin server, shared modules, and React Native client
+npm run typecheck
+
+# Typecheck and build the self-hosted Web Console into server/web-dist/
+npm --prefix web run typecheck
+npm run build:web
+
+# Run unit, integration, and privacy/store compliance tests
+npm test
+```
+
+## Configuration Summary
+
+Settings are exposed cleanly in Paseo's plugin settings panel (via `shared/contracts.ts`):
+
+- **Storage & Routing**: `storageMode` (`local` default | `self-hosted` | `cloud`), `selfHostedEndpoint`, `allowToolCredentialProbe` (default `false`), `projectRegistryPath`, `cloudEndpoint`
+- **Context Injection**: `injectOnOpen`, per-harness toggles (`injectClaude`, `injectCodex`, `injectAntigravity`), `maxInjectChars` (`1800`), `injectTimeoutMs` (`2500`), `defaultStore` (`all`)
+- **Context Guard & Handoff**: `handoffGuardEnabled`, `guardContextPctThreshold` (`45%`), `guardCriticalPct` (`80%`), cooldown & escalation controls, `handoffArchiveSourceDefault` (`true`)
+- **Web Console & Optional Integrations**: `webConsoleEnabled` (`true`), `webConsolePort` (`6768`), `webConsoleBindPrivateNet` (`false`), `enableBotsIntegration` (`false`), `locale` (`en` | `zh-CN`)
+
+## Security & Privacy Model
+
+- **No `0.0.0.0` binding**: `MemoryWebConsoleServer` only binds `127.0.0.1` by default (optional private-network interface binding requires explicit opt-in) and validates both `Host` headers and `X-Memory-Studio: 1` CSRF protection on all mutating `/api/*` requests.
+- **Credential & Path Isolation**: Directories matching credential patterns (`/.ssh/`, `/.aws/`, `/.gnupg/`, `/.codex/`, `/.claude/`, `/secrets/`, etc.) automatically trip the workspace breaker. Secret patterns (`sk-`, `Bearer`, `github_pat_`, private keys, password literals) are rejected or redacted across stored memories, drafts, handoffs, and audit logs.
+- **No Unsolicited Reads**: Opt-in integrations (`allowToolCredentialProbe`, `enableBotsIntegration`) remain `false` until explicitly turned on by the user, and `bots-bridge.ts` strips nested `apps`/credential fields when enabled.
+
+## Contributing & License
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for development expectations and our PR checklist.
+
+Licensed under the [Apache-2.0 License](LICENSE).

@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose a new feature, storage adapter, or UI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the workflow, settings, or API changes you have in mind.
+    validations:
+      required: true

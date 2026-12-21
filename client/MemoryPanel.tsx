@@ -23,6 +23,7 @@ import {
   memoryStudioSettings,
   memoryUpdateRpc,
   memoryWebInfoRpc,
+  memoryWebTokenRpc,
   QueryStoreSchema,
 } from "../shared/contracts.js";
 import { t } from "../shared/i18n.js";
@@ -109,6 +110,7 @@ export function MemoryPanel({
   const callStore = useRpc(memoryStoreRpc);
   const callUpdate = useRpc(memoryUpdateRpc);
   const callWebInfo = useRpc(memoryWebInfoRpc);
+  const callWebToken = useRpc(memoryWebTokenRpc);
 
   const [uiState, setUiState] = useTabState(tab, tabStateSchema, {
     mode: "search",
@@ -378,9 +380,14 @@ export function MemoryPanel({
       return;
     }
     const isMobile = layout.platform === "android" || layout.platform === "ios";
-    const url = isMobile
-      ? info.privateNetUrl ?? info.localUrl
-      : info.localUrl ?? info.privateNetUrl;
+    const usePrivateUrl = isMobile ? Boolean(info.privateNetUrl) : !info.localUrl && Boolean(info.privateNetUrl);
+    let url = usePrivateUrl ? info.privateNetUrl : info.localUrl;
+    if (usePrivateUrl && info.privateNetUrl) {
+      const tokenInfo = await callWebToken({}).catch(() => null);
+      if (tokenInfo?.privateNetUnlockUrl) {
+        url = tokenInfo.privateNetUnlockUrl;
+      }
+    }
     if (!url) {
       toast.error(t(locale, "No Web Studio URL available", "未找到可用的 Web 工作台地址"));
       return;

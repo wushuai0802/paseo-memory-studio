@@ -1,6 +1,7 @@
 import type {
   AnalyzeThoughtResponse,
   AuditEntry,
+  AuthStatusResponse,
   BotsResponse,
   ConsolidationCandidatesResponse,
   GlossaryTopic,
@@ -39,7 +40,11 @@ async function requestJson<T>(
   if (init?.mutating) {
     headers.set("X-Memory-Studio", "1");
   }
-  const resp = await fetch(url, { ...init, headers });
+  const resp = await fetch(url, {
+    credentials: "same-origin",
+    ...init,
+    headers,
+  });
   const text = await resp.text();
   let data: Record<string, unknown> = {};
   if (text) {
@@ -62,6 +67,26 @@ async function requestJson<T>(
 }
 
 export const api = {
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return requestJson<AuthStatusResponse>("/api/auth/status");
+  },
+
+  loginWithToken(token: string): Promise<{ ok: boolean; authenticated: boolean }> {
+    return requestJson<{ ok: boolean; authenticated: boolean }>("/api/auth/login", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify({ token }),
+    });
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>("/api/auth/logout", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify({}),
+    });
+  },
+
   getStatus(): Promise<StatusResponse> {
     return requestJson<StatusResponse>("/api/status");
   },

@@ -1,7 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { networkInterfaces } from "node:os";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MemoryItem, MemoryStudioSettingsValues, StorageMode } from "../shared/contracts.js";
@@ -42,9 +42,19 @@ import {
 } from "./registry-loader.js";
 import { resolveStorageProvider } from "./storage/index.js";
 import { resolvePluginDataDir } from "./usage-probe.js";
+import {
+  buildClearSessionCookie,
+  buildSessionSetCookie,
+  extractBearerToken,
+  loadOrCreateWebAccessToken,
+  maskAccessToken,
+  rotateWebAccessTokenFile,
+  safeEqualSecret,
+  WebAuthManager,
+} from "./web-auth.js";
 import { renderWebConsoleHtml } from "./web-ui.js";
 
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.0.1";
 
 const STATIC_MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -157,9 +167,28 @@ export interface WebConsoleInfo {
   port: number;
   localUrl: string | null;
   privateNetUrl: string | null;
+  privateNetInterface?: string | null;
+  privateNetAuthRequired?: boolean;
   bindAddresses: string[];
   storageMode: StorageMode;
   lastError: string | null;
+}
+
+export interface WebAccessTokenInfo {
+  token: string;
+  maskedToken: string;
+  createdAtIso: string;
+  privateNetUnlockUrl: string | null;
+}
+
+export interface WebAccessTokenRotateResult extends WebAccessTokenInfo {
+  sessionsRevoked: number;
+}
+
+export interface VerifiedTailscaleBind {
+  ip: string | null;
+  interfaceName: string | null;
+  unverifiedCgnatFound: boolean;
 }
 
 export function isTailscaleCgnatIpv4(ip: string): boolean {
@@ -170,24 +199,44 @@ export function isTailscaleCgnatIpv4(ip: string): boolean {
   return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
-export function findPrivateNetBindIp(): string | null {
+/**
+ * Matches only explicitly verifiable Tailscale interface names (zero external shell subprocesses).
+ * Rejects generic carrier/tunnel names such as rmnet0, eth0, wg0, and macOS utunN so
+ * unrelated 100.64.0.0/10 interfaces can never be trusted implicitly.
+ */
+export function isTrustedTailscaleInterfaceName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return /^tailscale(?:[\s_-]*\d+|[\s_-]+tunnel(?:[\s_-]*\d+)?)?$/i.test(trimmed);
+}
+
+export function findVerifiedTailscaleBind(
+  ifaces?: NodeJS.Dict<NetworkInterfaceInfo[]>,
+): VerifiedTailscaleBind {
   try {
-    const ifaces = networkInterfaces();
-    const candidates: { name: string; ip: string }[] = [];
-    for (const [name, entries] of Object.entries(ifaces)) {
+    const map = ifaces ?? networkInterfaces();
+    let unverifiedCgnatFound = false;
+    for (const [name, entries] of Object.entries(map)) {
       if (!entries) continue;
       for (const entry of entries) {
-        if (entry.family === "IPv4" && !entry.internal && isTailscaleCgnatIpv4(entry.address)) {
-          candidates.push({ name, ip: entry.address });
+        if (entry.family !== "IPv4" || entry.internal) continue;
+        if (!isTailscaleCgnatIpv4(entry.address)) continue;
+        if (isTrustedTailscaleInterfaceName(name)) {
+          return { ip: entry.address, interfaceName: name, unverifiedCgnatFound };
         }
+        unverifiedCgnatFound = true;
       }
     }
-    if (candidates.length === 0) return null;
-    const named = candidates.find((c) => /tailscale/i.test(c.name));
-    return (named ?? candidates[0]).ip;
+    return { ip: null, interfaceName: null, unverifiedCgnatFound };
   } catch {
-    return null;
+    return { ip: null, interfaceName: null, unverifiedCgnatFound: false };
   }
+}
+
+export function findPrivateNetBindIp(
+  ifaces?: NodeJS.Dict<NetworkInterfaceInfo[]>,
+): string | null {
+  return findVerifiedTailscaleBind(ifaces).ip;
 }
 
 export function normalizeRemoteIp(raw: string | undefined | null): string {
@@ -198,14 +247,32 @@ export function normalizeRemoteIp(raw: string | undefined | null): string {
   return trimmed;
 }
 
+export function isLoopbackIp(rawIp: string | undefined | null): boolean {
+  const ip = normalizeRemoteIp(rawIp);
+  return ip === "127.0.0.1" || ip === "::1";
+}
+
+/**
+ * Requires both remoteAddress and localAddress to be loopback before granting
+ * passwordless local access. Missing addresses fail closed to false.
+ */
+export function isDualLoopbackConnection(
+  remoteAddress: string | undefined | null,
+  localAddress: string | undefined | null,
+): boolean {
+  return isLoopbackIp(remoteAddress) && isLoopbackIp(localAddress);
+}
+
 export function isAllowedClientRemoteIp(
   rawIp: string | undefined | null,
   allowPrivateNet: boolean,
+  boundPrivateNetIp?: string | null,
 ): boolean {
   const ip = normalizeRemoteIp(rawIp);
   if (!ip) return false;
   if (ip === "127.0.0.1" || ip === "::1") return true;
-  return allowPrivateNet ? isTailscaleCgnatIpv4(ip) : false;
+  if (!allowPrivateNet || !boundPrivateNetIp) return false;
+  return isTailscaleCgnatIpv4(ip);
 }
 
 export function extractHostname(hostHeader: string | undefined | null): string {
@@ -238,12 +305,18 @@ export function isAllowedHostHostname(hostname: string, privateNetIp: string | n
   return false;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+    ...(extraHeaders ?? {}),
   });
   res.end(body);
 }
@@ -304,6 +377,7 @@ export class MemoryWebConsoleServer {
   private readonly getSettings: SettingsReader;
   private servers: Server[] = [];
   private privateNetIp: string | null = null;
+  private privateNetInterface: string | null = null;
   private activePort = 6768;
   private enabled = false;
   private running = false;
@@ -318,6 +392,9 @@ export class MemoryWebConsoleServer {
   private readonly customRegistryPath?: string;
   private readonly customAuditFilePath?: string;
   private readonly getPaseoApiDep?: () => PaseoApi | null;
+  private readonly customNetworkInterfacesProvider?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+  private readonly listenHostFn: (server: Server, port: number, host: string) => Promise<number>;
+  private readonly authManager: WebAuthManager;
   private attachedPaseoApi: PaseoApi | null = null;
 
   constructor(deps: {
@@ -329,6 +406,9 @@ export class MemoryWebConsoleServer {
     registryPath?: string;
     auditFilePath?: string;
     getPaseoApi?: () => PaseoApi | null;
+    networkInterfacesProvider?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+    listenHost?: (server: Server, port: number, host: string) => Promise<number>;
+    authManager?: WebAuthManager;
   }) {
     this.getSettings = deps.getSettings;
     this.customWebDistDir = deps.webDistDir;
@@ -338,6 +418,9 @@ export class MemoryWebConsoleServer {
     this.customRegistryPath = deps.registryPath;
     this.customAuditFilePath = deps.auditFilePath;
     this.getPaseoApiDep = deps.getPaseoApi;
+    this.customNetworkInterfacesProvider = deps.networkInterfacesProvider;
+    this.listenHostFn = deps.listenHost ?? listenOnHost;
+    this.authManager = deps.authManager ?? new WebAuthManager();
   }
 
   public attachPaseoApi(api: PaseoApi | null | undefined): void {
@@ -387,9 +470,44 @@ export class MemoryWebConsoleServer {
       port: this.activePort,
       localUrl: this.running && localBound ? `http://127.0.0.1:${this.activePort}/` : null,
       privateNetUrl: this.running && privIp ? `http://${privIp}:${this.activePort}/` : null,
+      privateNetInterface: this.running && privIp ? this.privateNetInterface : null,
+      privateNetAuthRequired: true,
       bindAddresses: [...this.bindAddresses],
       storageMode: this.storageMode,
       lastError: this.lastError,
+    };
+  }
+
+  public getAccessTokenInfo(): WebAccessTokenInfo {
+    const record = loadOrCreateWebAccessToken(this.resolveDataDir());
+    const privUrl = this.getInfo().privateNetUrl;
+    return {
+      token: record.token,
+      maskedToken: maskAccessToken(record.token),
+      createdAtIso: record.createdAtIso,
+      privateNetUnlockUrl: privUrl ? `${privUrl}#token=${encodeURIComponent(record.token)}` : null,
+    };
+  }
+
+  public rotateAccessToken(): WebAccessTokenRotateResult {
+    const record = rotateWebAccessTokenFile(this.resolveDataDir());
+    const sessionsRevoked = this.authManager.revokeAllSessions();
+    appendAuditEvent(
+      {
+        source: "paseo-plugin",
+        action: "auth-token-rotated",
+        status: "ok",
+        detail: `Rotated remote Web Console token (${sessionsRevoked} session(s) revoked)`,
+      },
+      this.resolveAuditPath(),
+    );
+    const privUrl = this.getInfo().privateNetUrl;
+    return {
+      token: record.token,
+      maskedToken: maskAccessToken(record.token),
+      createdAtIso: record.createdAtIso,
+      privateNetUnlockUrl: privUrl ? `${privUrl}#token=${encodeURIComponent(record.token)}` : null,
+      sessionsRevoked,
     };
   }
 
@@ -413,6 +531,8 @@ export class MemoryWebConsoleServer {
     this.servers = [];
     this.running = false;
     this.bindAddresses = [];
+    this.privateNetIp = null;
+    this.privateNetInterface = null;
     if (active.length > 0) {
       await Promise.all(active.map((s) => closeServer(s)));
     }
@@ -427,24 +547,32 @@ export class MemoryWebConsoleServer {
       return;
     }
 
-    const desiredPrivateIp = settings.webConsoleBindPrivateNet ? findPrivateNetBindIp() : null;
-    const desiredAddrs =
-      desiredPrivateIp && desiredPrivateIp !== "127.0.0.1"
-        ? ["127.0.0.1", desiredPrivateIp]
-        : ["127.0.0.1"];
+    const privateBind = settings.webConsoleBindPrivateNet
+      ? findVerifiedTailscaleBind(this.customNetworkInterfacesProvider?.())
+      : { ip: null, interfaceName: null, unverifiedCgnatFound: false };
+    const desiredPrivateIp = privateBind.ip && privateBind.ip !== "127.0.0.1" ? privateBind.ip : null;
+    const desiredAddrs = desiredPrivateIp ? ["127.0.0.1", desiredPrivateIp] : ["127.0.0.1"];
+    const fallbackNotice =
+      settings.webConsoleBindPrivateNet && !desiredPrivateIp
+        ? privateBind.unverifiedCgnatFound
+          ? "No verified Tailscale interface found (unverified 100.64.0.0/10 interfaces, including macOS utunN, are ignored for safety); keeping loopback 127.0.0.1 only."
+          : "No verified Tailscale interface detected; keeping loopback 127.0.0.1 only."
+        : null;
 
     if (
       this.running &&
       this.activePort === settings.webConsolePort &&
       JSON.stringify(this.bindAddresses) === JSON.stringify(desiredAddrs)
     ) {
+      this.privateNetIp = desiredPrivateIp;
+      this.privateNetInterface = desiredPrivateIp ? privateBind.interfaceName : null;
+      this.lastError = fallbackNotice;
       return;
     }
 
     await this.stopListeners();
 
     this.activePort = settings.webConsolePort;
-    this.privateNetIp = desiredPrivateIp;
     this.lastError = null;
     const bound: string[] = [];
     const errs: string[] = [];
@@ -455,7 +583,7 @@ export class MemoryWebConsoleServer {
         void this.handleRequest(req, res);
       });
       try {
-        resolvedPort = await listenOnHost(srv, resolvedPort, host);
+        resolvedPort = await this.listenHostFn(srv, resolvedPort, host);
         this.servers.push(srv);
         bound.push(host);
       } catch (err) {
@@ -467,7 +595,7 @@ export class MemoryWebConsoleServer {
             void this.handleRequest(req, res);
           });
           try {
-            resolvedPort = await listenOnHost(srv, resolvedPort, host);
+            resolvedPort = await this.listenHostFn(srv, resolvedPort, host);
             this.servers.push(srv);
             bound.push(host);
             continue;
@@ -481,10 +609,22 @@ export class MemoryWebConsoleServer {
       }
     }
 
+    const actuallyBoundPrivateIp =
+      desiredPrivateIp && bound.includes(desiredPrivateIp) ? desiredPrivateIp : null;
+    this.privateNetIp = actuallyBoundPrivateIp;
+    this.privateNetInterface = actuallyBoundPrivateIp ? privateBind.interfaceName : null;
     this.activePort = resolvedPort;
     this.bindAddresses = bound;
     this.running = bound.length > 0;
-    this.lastError = errs.length > 0 ? errs.join("; ") : null;
+    if (actuallyBoundPrivateIp) {
+      try {
+        loadOrCreateWebAccessToken(this.resolveDataDir());
+      } catch (err) {
+        errs.push(`token: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const statusMessages = [...(fallbackNotice ? [fallbackNotice] : []), ...errs];
+    this.lastError = statusMessages.length > 0 ? statusMessages.join("; ") : null;
 
     if (this.running) {
       console.log(
@@ -499,16 +639,27 @@ export class MemoryWebConsoleServer {
     try {
       const settings = await this.getSettings();
       this.storageMode = settings.storageMode;
-      const allowPrivate = settings.webConsoleBindPrivateNet;
-
       const remoteAddr = req.socket?.remoteAddress;
-      if (!isAllowedClientRemoteIp(remoteAddr, allowPrivate)) {
-        sendJson(res, 403, { error: "Forbidden: local loopback or enabled private network only" });
-        return;
+      const localAddr = req.socket?.localAddress;
+      const isLoopback = isDualLoopbackConnection(remoteAddr, localAddr);
+      const boundPrivateIp = this.privateNetIp;
+      const allowPrivate = settings.webConsoleBindPrivateNet && Boolean(boundPrivateIp);
+
+      if (!isLoopback) {
+        const localNormalized = normalizeRemoteIp(localAddr);
+        const remoteAllowed =
+          allowPrivate &&
+          Boolean(boundPrivateIp) &&
+          localNormalized === boundPrivateIp &&
+          isAllowedClientRemoteIp(remoteAddr, true, boundPrivateIp);
+        if (!remoteAllowed) {
+          sendJson(res, 403, { error: "Forbidden: local loopback or verified Tailscale interface only" });
+          return;
+        }
       }
 
       const reqHost = extractHostname(req.headers.host);
-      if (!isAllowedHostHostname(reqHost, allowPrivate ? this.privateNetIp : null)) {
+      if (!isAllowedHostHostname(reqHost, allowPrivate ? boundPrivateIp : null)) {
         sendJson(res, 403, { error: "Forbidden: invalid Host header" });
         return;
       }
@@ -526,7 +677,7 @@ export class MemoryWebConsoleServer {
         if (origin) {
           try {
             const originHost = new URL(origin).hostname.toLowerCase();
-            if (!isAllowedHostHostname(originHost, allowPrivate ? this.privateNetIp : null)) {
+            if (!isAllowedHostHostname(originHost, allowPrivate ? boundPrivateIp : null)) {
               sendJson(res, 403, { error: "Forbidden cross-origin mutation" });
               return;
             }
@@ -602,8 +753,168 @@ export class MemoryWebConsoleServer {
       }
 
       const dataDir = this.resolveDataDir();
-      const registryPath = this.resolveRegistryPath(settings);
       const auditPath = this.resolveAuditPath();
+      const clientKey = normalizeRemoteIp(remoteAddr) || "unknown";
+
+      if (method === "GET" && pathname === "/api/auth/status") {
+        let authenticated = isLoopback;
+        if (!isLoopback) {
+          const tokenRecord = loadOrCreateWebAccessToken(dataDir);
+          const bearer = extractBearerToken(req.headers.authorization);
+          if (bearer && safeEqualSecret(bearer, tokenRecord.token)) {
+            authenticated = true;
+          } else {
+            authenticated = this.authManager.verifySessionCookie(
+              req.headers.cookie,
+              tokenRecord.token,
+            );
+          }
+        }
+        sendJson(res, 200, {
+          authenticated,
+          authRequired: !isLoopback,
+          isLoopback,
+          locale: settings.locale,
+          pluginVersion: PLUGIN_VERSION,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/login") {
+        const limitState = this.authManager.checkRateLimit(clientKey);
+        if (limitState.limited) {
+          sendJson(
+            res,
+            429,
+            { error: "Too many failed authentication attempts. Please retry later." },
+            { "Retry-After": String(limitState.retryAfterSec) },
+          );
+          return;
+        }
+        const body = await readJsonBody(req);
+        const candidate = typeof body.token === "string" ? body.token.trim() : "";
+        const tokenRecord = loadOrCreateWebAccessToken(dataDir);
+        if (!safeEqualSecret(candidate, tokenRecord.token)) {
+          const failureLimit = this.authManager.recordAuthFailure(clientKey);
+          appendAuditEvent(
+            {
+              source: "paseo-web",
+              action: "auth-failed",
+              status: "blocked",
+              detail: failureLimit.limited
+                ? `Remote auth failed and rate-limited client ${clientKey}`
+                : `Remote auth failed from client ${clientKey}`,
+            },
+            auditPath,
+          );
+          if (failureLimit.limited) {
+            sendJson(
+              res,
+              429,
+              { error: "Too many failed authentication attempts. Please retry later." },
+              { "Retry-After": String(failureLimit.retryAfterSec) },
+            );
+            return;
+          }
+          sendJson(res, 401, { error: "Invalid access token" });
+          return;
+        }
+        this.authManager.clearAuthFailures(clientKey);
+        const sid = this.authManager.createSession(tokenRecord.token);
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "auth-login",
+            status: "ok",
+            detail: `Remote Web Console login from ${clientKey}`,
+          },
+          auditPath,
+        );
+        sendJson(
+          res,
+          200,
+          { ok: true, authenticated: true },
+          { "Set-Cookie": buildSessionSetCookie(sid, this.authManager.sessionTtlSec) },
+        );
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/logout") {
+        this.authManager.deleteSessionCookie(req.headers.cookie);
+        sendJson(
+          res,
+          200,
+          { ok: true },
+          { "Set-Cookie": buildClearSessionCookie() },
+        );
+        return;
+      }
+
+      if (!isLoopback && pathname.startsWith("/api/")) {
+        const tokenRecord = loadOrCreateWebAccessToken(dataDir);
+        const authHeader = req.headers.authorization;
+        const bearer = extractBearerToken(authHeader);
+        let authorized = false;
+
+        if (bearer !== null || (typeof authHeader === "string" && authHeader.trim().length > 0)) {
+          const limitState = this.authManager.checkRateLimit(clientKey);
+          if (limitState.limited) {
+            sendJson(
+              res,
+              429,
+              { error: "Too many failed authentication attempts. Please retry later." },
+              { "Retry-After": String(limitState.retryAfterSec) },
+            );
+            return;
+          }
+          if (bearer !== null && safeEqualSecret(bearer, tokenRecord.token)) {
+            this.authManager.clearAuthFailures(clientKey);
+            authorized = true;
+          } else {
+            const failureLimit = this.authManager.recordAuthFailure(clientKey);
+            appendAuditEvent(
+              {
+                source: "paseo-web",
+                action: "auth-failed",
+                status: "blocked",
+                detail: failureLimit.limited
+                  ? `Invalid bearer token and rate-limited client ${clientKey}`
+                  : `Invalid bearer token from client ${clientKey}`,
+              },
+              auditPath,
+            );
+            if (failureLimit.limited) {
+              sendJson(
+                res,
+                429,
+                { error: "Too many failed authentication attempts. Please retry later." },
+                { "Retry-After": String(failureLimit.retryAfterSec) },
+              );
+              return;
+            }
+          }
+        } else {
+          authorized = this.authManager.verifySessionCookie(
+            req.headers.cookie,
+            tokenRecord.token,
+          );
+        }
+
+        if (!authorized) {
+          sendJson(
+            res,
+            401,
+            {
+              error: "Unauthorized: remote access requires a valid access token or session",
+              authRequired: true,
+            },
+            { "WWW-Authenticate": 'Bearer realm="Memory Studio"' },
+          );
+          return;
+        }
+      }
+
+      const registryPath = this.resolveRegistryPath(settings);
       const draftsPath = this.resolveDraftsPath();
       const provider = await resolveStorageProvider(settings, { dataDir });
 

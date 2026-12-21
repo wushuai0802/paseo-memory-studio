@@ -8,7 +8,7 @@ Memory Studio 为 Paseo 提供跨 Agent 持久化共享记忆、开新窗自动�
 
 - **本地零配置存储（`local`，默认）**：数据直接保存在插件本地目录，优先使用 Node 内置 SQLite WAL 模式（`node:sqlite`），在旧运行时下自动无缝回退至原子化 JSON 文件（`memory-store.json`）。
 - **自托管 HTTP 服务（`self-hosted`）**：对接自行部署的 [`mcp-memory-service`](https://github.com/doobidoo/mcp-memory-service) 实例，使用自定义端点与认证密钥。
-- **云端存储预留桩（`cloud`）**：v1.0.0 仅保留接口骨架，默认离线且不产生任何外发网络请求。
+- **云端存储预留桩（`cloud`）**：v1.0.x 仅保留接口骨架，默认离线且不产生任何外发网络请求。
 
 ## 核心能力
 
@@ -22,12 +22,13 @@ Memory Studio 为 Paseo 提供跨 Agent 持久化共享记忆、开新窗自动�
 
 ## 隐私与安全边界
 
-- **本地回环默认绑定**：Web 工作台默认仅监听 `127.0.0.1`（`webConsoleBindPrivateNet: false`），私网地址绑定须手动开启，严禁监听 `0.0.0.0`；所有写操作接口强制校验 Host 与 `X-Memory-Studio: 1` 请求头防跨站伪造。
+- **可验证 Tailscale 绑定与安全回退**：Web 工作台默认仅监听 `127.0.0.1`（`webConsoleBindPrivateNet: false`），严禁监听 `0.0.0.0`。开启私网访问后仅通过 `node:os` 匹配明确可验证的 Tailscale 网卡名称（不调用外部子进程），绝不回退至无关 `100.64.0.0/10` 运营商网段或 macOS `utunN` 等无法验证的接口；无法验证时自动安全回退仅监听 `127.0.0.1` 并在设置页提示原因。
+- **非回环强制令牌/会话认证**：仅当连接 `remoteAddress` 与 `localAddress` 同时为本机回环（`127.0.0.1` 或 `::1`）时免鉴权；任何非回环来源仅可加载静态壳页、`GET /api/auth/status`、`POST /api/auth/login` 与 `POST /api/auth/logout`，其余全部 `/api/*` 接口（含 `GET /api/notes` 与 Bots 派单接口）未认证一律返回 `401 Unauthorized`。认证支持 256 位随机访问令牌的 `Authorization: Bearer <token>` 或经 `POST /api/auth/login` 换取的 `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie（拒绝 `?token=` 查询参数；一键解锁链接仅使用 `#token=` 由前端立即清除地址栏），并内置定长安全比对、失败限流与令牌轮换。所有写操作接口同时强制校验 Host 与 `X-Memory-Studio: 1` 请求头防跨站伪造。
 - **敏感路径熔断器**：进入 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.codex`、`~/.claude`、`/secrets/` 等凭据目录时自动停止记忆读取与写入。
 - **密钥检测与脱敏**：写入记忆、草稿、交接摘要与 `audit.jsonl` 审计日志前统一扫描常见 API Key / Bearer Token / 私钥 / 明文密码特征并拦截或脱敏。
 - **可选联动默认关闭**：读取外部 CLI 配置探测端点（`allowToolCredentialProbe`）与联动 Paseo Bots（`enableBotsIntegration`，且自动剥离 `apps`/凭据字段）均默认关闭。
 
 ## 数据与语言
 
-- **本地数据范围**：仅保存于 Paseo 插件数据目录下的本地库（`memory.sqlite` / `memory-store.json`）、`project-registry.json`、`triage-drafts.json`、`audit.jsonl` 与 `handoffs/*.md`。
+- **本地数据范围**：仅保存于 Paseo 插件数据目录下的本地库（`memory.sqlite` / `memory-store.json`）、`project-registry.json`、`triage-drafts.json`、`web-console-token.json`（`0600` 权限）、`audit.jsonl` 与 `handoffs/*.md`。
 - **语言支持**：内置英文（默认）与简体中文界面，可在插件设置或 Web 工作台顶栏随时切换。

@@ -10,18 +10,28 @@ import {
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useRef } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { memoryHealthRpc, memoryStudioSettings, memoryWebInfoRpc } from "../shared/contracts.js";
+import {
+  memoryHealthRpc,
+  memoryStudioSettings,
+  memoryWebInfoRpc,
+  memoryWebTokenRotateRpc,
+  memoryWebTokenRpc,
+} from "../shared/contracts.js";
 import { t } from "../shared/i18n.js";
 import { BUILTIN_QUERY_STORES } from "../shared/workspace-map.js";
 
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(memoryStudioSettings);
   const toast = useToast();
+  const queryClient = useQueryClient();
   const callHealth = useRpc(memoryHealthRpc);
   const callWebInfo = useRpc(memoryWebInfoRpc);
+  const callWebToken = useRpc(memoryWebTokenRpc);
+  const callWebTokenRotate = useRpc(memoryWebTokenRotateRpc);
+  const [tokenRevealed, setTokenRevealed] = useState(false);
   const endpointRef = useRef<SettingsInputHandle>(null);
   const registryPathRef = useRef<SettingsInputHandle>(null);
 
@@ -29,6 +39,42 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
     queryKey: ["memory-studio", "web-info"],
     queryFn: () => callWebInfo({}),
     staleTime: 15_000,
+  });
+
+  const webTokenQuery = useQuery({
+    queryKey: ["memory-studio", "web-token"],
+    queryFn: () => callWebToken({}),
+    staleTime: 30_000,
+  });
+
+  const rotateTokenMutation = useMutation({
+    mutationFn: () => callWebTokenRotate({}),
+    onSuccess: (res) => {
+      const loc = settings.status === "ready" ? settings.values.locale : "en";
+      queryClient.setQueryData(["memory-studio", "web-token"], {
+        token: res.token,
+        maskedToken: res.maskedToken,
+        createdAtIso: res.createdAtIso,
+        privateNetUnlockUrl: res.privateNetUnlockUrl,
+      });
+      setTokenRevealed(false);
+      toast.show(
+        t(
+          loc,
+          `Rotated access token (${res.sessionsRevoked} session(s) revoked)`,
+          `已轮换访问令牌（已吊销 ${res.sessionsRevoked} 个远端会话）`,
+        ),
+        { variant: "success" },
+      );
+    },
+    onError: (err) => {
+      const loc = settings.status === "ready" ? settings.values.locale : "en";
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t(loc, "Failed to rotate token", "轮换令牌失败"),
+      );
+    },
   });
 
   const testHealthMutation = useMutation({
@@ -440,17 +486,22 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label={t(locale, "Allow private-network (Tailscale CGNAT) access", "允许经 Tailscale 私有网段访问")}
+            label={t(
+              locale,
+              "Allow verified Tailscale private-network access",
+              "允许经已验证的 Tailscale 私有网卡访问",
+            )}
             hint={t(
               locale,
-              "Disabled by default. When enabled, binds both 127.0.0.1 and your detected 100.64.0.0/10 address for mobile access.",
-              "默认关闭。开启后同时绑定本机回环与检测到的 Tailscale 私有 IP，绝不监听 0.0.0.0。",
+              "Disabled by default. Binds only a verified Tailscale interface (never unrelated 100.64.0.0/10 interfaces such as macOS utunN or 0.0.0.0). Falls back to 127.0.0.1 if unverified. All non-loopback requests require the Access Token.",
+              "默认关闭。仅绑定可验证的 Tailscale 网卡（绝不回退至无关 100.64.0.0/10 网段、macOS utunN 或 0.0.0.0）。无法验证时自动回退仅监听 127.0.0.1，且所有非回环请求均强制校验访问令牌。",
             )}
             value={values.webConsoleBindPrivateNet}
             disabled={saving || !values.webConsoleEnabled}
             onValueChange={async (webConsoleBindPrivateNet) => {
               await patchValues({ webConsoleBindPrivateNet });
-              void webInfoQuery.refetch();
+              await webInfoQuery.refetch();
+              void webTokenQuery.refetch();
             }}
           />
           <SettingsSwitch
@@ -485,17 +536,112 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
           <SettingsAction
             label={t(locale, "Private Network URL (Mobile)", "私有网段访问地址（手机）")}
             hint={
-              webInfoQuery.data?.privateNetUrl ??
-              webInfoQuery.data?.lastError ??
-              t(locale, "Disabled or no private network detected", "已关闭或未检测到私有网段地址")
+              webInfoQuery.data?.privateNetUrl
+                ? `${webInfoQuery.data.privateNetUrl}${
+                    webInfoQuery.data.privateNetInterface
+                      ? ` (${webInfoQuery.data.privateNetInterface})`
+                      : ""
+                  }`
+                : webInfoQuery.data?.lastError
+                  ? t(
+                      locale,
+                      webInfoQuery.data.lastError,
+                      webInfoQuery.data.lastError.includes("unverified 100.64.0.0/10")
+                        ? "未检测到可验证的 Tailscale 网卡（已安全忽略未验证的 100.64.0.0/10 与 macOS utunN 接口），当前仅监听 127.0.0.1。"
+                        : webInfoQuery.data.lastError.includes("No verified Tailscale")
+                          ? "未检测到可验证的 Tailscale 网卡，当前仅监听 127.0.0.1。"
+                          : webInfoQuery.data.lastError,
+                    )
+                  : t(
+                      locale,
+                      "Disabled or no verified Tailscale interface detected",
+                      "已关闭或未检测到可验证的 Tailscale 网卡",
+                    )
             }
-            actionLabel={t(locale, "Copy URL", "复制地址")}
+            actionLabel={t(locale, "Copy Unlock Link", "复制一键解锁链接")}
             disabled={!webInfoQuery.data?.privateNetUrl}
             onPress={async () => {
-              if (webInfoQuery.data?.privateNetUrl) {
-                await copyText(webInfoQuery.data.privateNetUrl);
-                toast.show(t(locale, "Copied URL", "已复制 Web 工作台地址"), { variant: "success" });
+              if (!webInfoQuery.data?.privateNetUrl) return;
+              try {
+                const tokenInfo = await callWebToken({});
+                const unlockUrl = tokenInfo.privateNetUnlockUrl ?? webInfoQuery.data.privateNetUrl;
+                await copyText(unlockUrl);
+                toast.show(
+                  t(
+                    locale,
+                    "Copied unlock link (#token= is cleared automatically by the page)",
+                    "已复制一键解锁链接（打开后前端会自动清除地址栏 #token=）",
+                  ),
+                  { variant: "success" },
+                );
+              } catch (err) {
+                toast.error(
+                  err instanceof Error
+                    ? err.message
+                    : t(locale, "Failed to read access token", "读取访问令牌失败"),
+                );
               }
+            }}
+          />
+          <SettingsAction
+            label={t(locale, "Remote Access Token", "远端访问令牌")}
+            hint={
+              webTokenQuery.data
+                ? tokenRevealed
+                  ? webTokenQuery.data.token
+                  : webTokenQuery.data.maskedToken
+                : t(locale, "Stored locally (0600)", "本地专用文件保存（0600 权限）")
+            }
+            actionLabel={
+              tokenRevealed
+                ? t(locale, "Hide Token", "隐藏令牌")
+                : t(locale, "Show Token", "查看令牌")
+            }
+            disabled={webTokenQuery.isLoading}
+            onPress={async () => {
+              if (!webTokenQuery.data) {
+                await webTokenQuery.refetch();
+              }
+              setTokenRevealed((prev) => !prev);
+            }}
+          />
+          <SettingsAction
+            label={t(locale, "Copy Raw Access Token", "复制原始访问令牌")}
+            hint={t(
+              locale,
+              "For manual unlock or Authorization: Bearer <token> requests.",
+              "用于手动粘贴解锁或 Authorization: Bearer <token> 请求。",
+            )}
+            actionLabel={t(locale, "Copy Token", "复制令牌")}
+            disabled={webTokenQuery.isLoading}
+            onPress={async () => {
+              try {
+                const tokenInfo = await callWebToken({});
+                await copyText(tokenInfo.token);
+                toast.show(
+                  t(locale, "Copied remote access token", "已复制远端访问令牌"),
+                  { variant: "success" },
+                );
+              } catch (err) {
+                toast.error(
+                  err instanceof Error
+                    ? err.message
+                    : t(locale, "Failed to copy token", "复制令牌失败"),
+                );
+              }
+            }}
+          />
+          <SettingsAction
+            label={t(locale, "Rotate Access Token", "轮换访问令牌")}
+            hint={t(
+              locale,
+              "Generates a new 256-bit token and immediately revokes all active remote cookie sessions.",
+              "生成新的 256 位令牌并立即吊销全部已登录的远端 Cookie 会话。",
+            )}
+            actionLabel={t(locale, "Rotate Token", "立即轮换")}
+            disabled={rotateTokenMutation.isPending}
+            onPress={() => {
+              rotateTokenMutation.mutate();
             }}
           />
           <SettingsAction

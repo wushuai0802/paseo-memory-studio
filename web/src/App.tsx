@@ -5,6 +5,8 @@ import {
   FolderGit2,
   HelpCircle,
   Languages,
+  Lock,
+  LogOut,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -13,8 +15,8 @@ import {
   Type,
   Workflow,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { api, ApiRequestError } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
 import { PlainGuideDrawer } from "./components/PlainGuideDrawer";
 import {
@@ -43,6 +45,21 @@ import { ProjectsView } from "./views/ProjectsView";
 const DENSITY_KEY = "memory-studio-density";
 const THEME_KEY = "memory-studio-theme";
 const DENSITY_ORDER: FontDensity[] = ["compact", "comfortable", "large"];
+
+function consumeHashAccessToken(): string | null {
+  try {
+    const rawHash = window.location.hash;
+    if (!rawHash || rawHash.length < 2) return null;
+    const params = new URLSearchParams(rawHash.slice(1));
+    const token = params.get("token")?.trim() ?? "";
+    if (!token) return null;
+    // Strip the fragment immediately so the access token never lingers in the address bar or history.
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    return token;
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const [locale, setLocale] = useState<WebLocale>(() => loadStoredWebLocale() ?? "en");
@@ -78,6 +95,13 @@ export default function App() {
   const [drafts, setDrafts] = useState<TriageDraft[]>([]);
   const [glossaryTopics, setGlossaryTopics] = useState<GlossaryTopic[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+
+  const [authState, setAuthState] = useState<"checking" | "locked" | "authenticated">("checking");
+  const [authRequired, setAuthRequired] = useState(false);
+  const [pluginVersion, setPluginVersion] = useState("1.0.1");
+  const [tokenInput, setTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.density = density;
@@ -128,6 +152,9 @@ export default function App() {
           api.getGlossary(targetLocale),
         ]);
       setStatus(statusRes);
+      if (statusRes.pluginVersion) {
+        setPluginVersion(statusRes.pluginVersion);
+      }
       setProjects(projRes.projects);
       setInsights(insightsRes);
       setBotsResp(botsRes);
@@ -140,17 +167,137 @@ export default function App() {
           setLocale(serverLocale);
         }
       }
-    } catch {
-      // ignore transient reload failures
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.status === 401) {
+        setStatus(null);
+        setProjects([]);
+        setInsights(null);
+        setBotsResp(null);
+        setDrafts([]);
+        setGlossaryTopics([]);
+        setAuthRequired(true);
+        setAuthState("locked");
+        setAuthError(
+          pick(
+            targetLocale,
+            "Session expired or access token was rotated. Please unlock again.",
+            "会话已过期或访问令牌已轮换，请重新输入令牌解锁。",
+          ),
+        );
+      }
+      // ignore other transient reload failures
     } finally {
       setRefreshing(false);
     }
   }
 
   useEffect(() => {
+    let cancelled = false;
+    async function bootstrapAuth() {
+      const hashToken = consumeHashAccessToken();
+      let loginError: string | null = null;
+      if (hashToken) {
+        try {
+          await api.loginWithToken(hashToken);
+        } catch (err) {
+          loginError =
+            err instanceof Error
+              ? err.message
+              : pick(locale, "Invalid access token", "访问令牌无效");
+        }
+      }
+      try {
+        const auth = await api.getAuthStatus();
+        if (cancelled) return;
+        setAuthRequired(auth.authRequired);
+        if (auth.pluginVersion) {
+          setPluginVersion(auth.pluginVersion);
+        }
+        if (!localePinnedByUser && auth.locale) {
+          setLocale(normalizeWebLocale(auth.locale));
+        }
+        if (auth.authenticated) {
+          setAuthError(null);
+          setAuthState("authenticated");
+        } else {
+          setAuthError(loginError);
+          setAuthState("locked");
+        }
+      } catch {
+        if (cancelled) return;
+        setAuthRequired(true);
+        setAuthError(
+          loginError ??
+            pick(
+              locale,
+              "Unable to verify session status. Please unlock with your access token.",
+              "无法校验登录状态，请使用访问令牌解锁。",
+            ),
+        );
+        setAuthState("locked");
+      }
+    }
+    void bootstrapAuth();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (authState !== "authenticated") return;
     void refreshAll(false, locale);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locale]);
+  }, [authState, locale]);
+
+  async function handleUnlockSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const candidate = tokenInput.trim();
+    if (!candidate) {
+      setAuthError(
+        pick(locale, "Please enter the remote access token.", "请输入远端访问令牌。"),
+      );
+      return;
+    }
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      await api.loginWithToken(candidate);
+      setTokenInput("");
+      const auth = await api.getAuthStatus();
+      setAuthRequired(auth.authRequired);
+      setAuthState(auth.authenticated ? "authenticated" : "locked");
+      if (!auth.authenticated) {
+        setAuthError(
+          pick(locale, "Authentication failed. Please retry.", "认证未通过，请重试。"),
+        );
+      }
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : pick(locale, "Invalid access token", "访问令牌无效"),
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleLockOut() {
+    try {
+      await api.logout();
+    } catch {
+      // ignore logout error and clear local view anyway
+    }
+    setStatus(null);
+    setProjects([]);
+    setInsights(null);
+    setBotsResp(null);
+    setDrafts([]);
+    setGlossaryTopics([]);
+    setAuthError(null);
+    setAuthState("locked");
+  }
 
   const knownStores = useMemo(() => {
     const set = new Set<string>(["work", "personal", "global", "default"]);
@@ -193,6 +340,92 @@ export default function App() {
     setView("projects");
   }
 
+  if (authState === "checking") {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)] p-4">
+        <div className="text-sm text-[var(--text-secondary)]">
+          {pick(locale, "Verifying session...", "正在校验会话状态...")}
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === "locked") {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)] p-4">
+        <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-xl space-y-5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="h-10 w-10 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/40 flex items-center justify-center">
+                <Lock className="h-5 w-5 text-[var(--accent)]" />
+              </div>
+              <div>
+                <h1 className="text-base font-bold tracking-tight">
+                  {pick(locale, "Memory Studio", "记忆工作台 Memory Studio")}
+                </h1>
+                <p className="text-xs text-[var(--text-muted)]">
+                  {pick(
+                    locale,
+                    `Remote access authentication · v${pluginVersion}`,
+                    `远端访问安全认证 · v${pluginVersion}`,
+                  )}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleLocale}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] cursor-pointer"
+            >
+              <Languages className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
+            </button>
+          </div>
+
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            {pick(
+              locale,
+              "Non-loopback access requires your local Access Token. Open the unlock link from Paseo Settings > Memory Studio, or paste the token below to start an HttpOnly session.",
+              "非本机回环访问需要验证本地访问令牌。请使用 Paseo 设置 > 记忆工作台中的一键解锁链接，或在下方粘贴访问令牌换取安全会话。",
+            )}
+          </p>
+
+          <form onSubmit={(e) => void handleUnlockSubmit(e)} className="space-y-3">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                {pick(locale, "Access Token", "访问令牌")}
+              </span>
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                autoComplete="off"
+                placeholder={pick(locale, "Paste 64-character access token", "粘贴 64 位访问令牌")}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+
+            {authError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-60 cursor-pointer"
+            >
+              {authSubmitting
+                ? pick(locale, "Unlocking...", "正在解锁...")
+                : pick(locale, "Unlock Console", "解锁工作台")}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-dvh lg:h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 顶栏 */}
@@ -206,7 +439,7 @@ export default function App() {
               {pick(locale, "Memory Studio", "记忆工作台 Memory Studio")}
             </h1>
             <span className="text-[11px] text-[var(--text-muted)]">
-              v{status?.pluginVersion ?? "1.0.0"}
+              v{status?.pluginVersion ?? pluginVersion}
             </span>
           </div>
 
@@ -324,6 +557,17 @@ export default function App() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
           </button>
+
+          {authRequired && (
+            <button
+              type="button"
+              onClick={() => void handleLockOut()}
+              title={pick(locale, "Lock session", "锁定并退出会话")}
+              className="p-1.5 rounded-lg bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </header>
 

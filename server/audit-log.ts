@@ -21,7 +21,10 @@ export type AuditAction =
   | "handoff"
   | "blocked-sensitive-path"
   | "blocked-secret"
-  | "low-signal-drop";
+  | "low-signal-drop"
+  | "auth-login"
+  | "auth-failed"
+  | "auth-token-rotated";
 
 export interface AuditEntry {
   ts: string;

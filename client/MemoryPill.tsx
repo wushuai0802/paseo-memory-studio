@@ -15,6 +15,7 @@ import {
   memoryContextRpc,
   memoryHealthRpc,
   memoryWebInfoRpc,
+  memoryWebTokenRpc,
 } from "../shared/contracts.js";
 import { t } from "../shared/i18n.js";
 import { resolveWorkspaceMemoryScope } from "../shared/workspace-map.js";
@@ -55,6 +56,7 @@ function MemoryPopover({
   const queryClient = useQueryClient();
   const callContext = useRpc(memoryContextRpc);
   const callWebInfo = useRpc(memoryWebInfoRpc);
+  const callWebToken = useRpc(memoryWebTokenRpc);
   const callAction = useRpc(guardActionRpc);
   const { status: guardStatus, refresh: refreshGuard } = useAgentGuard(agentId);
   const [handoffModalOpen, setHandoffModalOpen] = useState(false);
@@ -124,9 +126,14 @@ function MemoryPopover({
       return;
     }
     const isMobile = layout.platform === "android" || layout.platform === "ios";
-    const targetUrl = isMobile
-      ? info.privateNetUrl ?? info.localUrl
-      : info.localUrl ?? info.privateNetUrl;
+    const usePrivateUrl = isMobile ? Boolean(info.privateNetUrl) : !info.localUrl && Boolean(info.privateNetUrl);
+    let targetUrl = usePrivateUrl ? info.privateNetUrl : info.localUrl;
+    if (usePrivateUrl && info.privateNetUrl) {
+      const tokenInfo = await callWebToken({}).catch(() => null);
+      if (tokenInfo?.privateNetUnlockUrl) {
+        targetUrl = tokenInfo.privateNetUnlockUrl;
+      }
+    }
     if (!targetUrl) {
       toast.error(t(locale, "No reachable Web Studio URL found", "未找到可用的 Web 工作台地址"));
       return;

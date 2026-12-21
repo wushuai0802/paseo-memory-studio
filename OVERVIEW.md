@@ -8,7 +8,7 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
 
 - **Local (`local`, default)**: Zero-configuration persistence inside the plugin data directory using Node's built-in SQLite runtime (`node:sqlite` in WAL mode) with automatic atomic JSON fallback (`memory-store.json`) if SQLite is unavailable.
 - **Self-Hosted HTTP (`self-hosted`)**: Connects to a self-hosted [`mcp-memory-service`](https://github.com/doobidoo/mcp-memory-service) instance using your configured endpoint and API key/bearer credentials.
-- **Cloud (`cloud`, reserved stub)**: Architectural placeholder in v1.0.0 with no outbound network requests or telemetry.
+- **Cloud (`cloud`, reserved stub)**: Architectural placeholder in v1.0.x with no outbound network requests or telemetry.
 
 ## Core Capabilities
 
@@ -22,13 +22,14 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
 
 ## Privacy & Security Boundaries
 
-- **Loopback-First Web Binding**: The Web Console binds exclusively to `127.0.0.1` by default (`webConsoleBindPrivateNet: false`). Binding to an additional private interface IP is strictly opt-in, and Memory Studio never listens on `0.0.0.0`. All state-changing HTTP requests enforce same-host verification and the `X-Memory-Studio: 1` CSRF guard header.
+- **Verified Tailscale Binding & Loopback Fallback**: The Web Console binds exclusively to `127.0.0.1` by default (`webConsoleBindPrivateNet: false`) and never listens on `0.0.0.0`. When private-network access is enabled, Memory Studio checks only explicitly verifiable Tailscale interface names via `node:os` (no shell subprocesses) and never falls back to unrelated `100.64.0.0/10` carrier interfaces or generic tunnel names such as macOS `utunN`. If no verified Tailscale interface is found, it safely stays on `127.0.0.1` and reports the reason in plugin settings.
+- **Mandatory Authentication for Non-Loopback Access**: Passwordless local access requires both socket `remoteAddress` and `localAddress` to be loopback (`127.0.0.1` or `::1`). Any non-loopback request can load only the empty SPA shell, static assets, `GET /api/auth/status`, `POST /api/auth/login`, and `POST /api/auth/logout`; every other `/api/*` endpoint (including `GET /api/notes` and Bots dispatch routes) returns `401 Unauthorized` unless authenticated with a 256-bit `Authorization: Bearer <token>` header or an `HttpOnly; SameSite=Strict; Path=/` session cookie obtained via `POST /api/auth/login` (URL `?token=` query parameters are rejected). Login uses constant-time comparison with byte-length checks, failed-attempt rate limiting, and one-click token rotation in settings. All mutating `/api/*` requests also enforce same-host verification and the `X-Memory-Studio: 1` CSRF guard header.
 - **Sensitive Directory Breaker**: Blocks context injection and memory persistence in sensitive credential paths (such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.codex`, `~/.claude`, and `/secrets/`).
 - **Secret Detection & Redaction**: Scans outgoing memory payloads, handoff summaries, drafts, and audit entries for common key/token/password patterns before writing.
 - **Opt-In Integrations Only**: Reading local CLI tool configs (`allowToolCredentialProbe`) and reading Paseo Bots rosters (`enableBotsIntegration`, with credential fields stripped) are both disabled by default.
 
 ## Data & Permissions
 
-- **Local Files Read/Written**: Plugin data files under your Paseo plugin data directory (`memory.sqlite` or `memory-store.json`, `project-registry.json`, `triage-drafts.json`, `audit.jsonl`, and archived handoff markdown files under `handoffs/`).
+- **Local Files Read/Written**: Plugin data files under your Paseo plugin data directory (`memory.sqlite` or `memory-store.json`, `project-registry.json`, `triage-drafts.json`, `web-console-token.json` with `0600` permissions, `audit.jsonl`, and archived handoff markdown files under `handoffs/`).
 - **Network Access**: Strictly local (`127.0.0.1`) in `local` mode. Outbound HTTP requests occur only when you configure `self-hosted` storage with an explicit endpoint.
 - **Language Support**: Available in English (`en`) and Simplified Chinese (`zh-CN`), switchable inside plugin settings and the Web Console header.

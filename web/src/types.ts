@@ -35,12 +35,22 @@ export interface StatusResponse {
     port: number;
     localUrl: string | null;
     privateNetUrl: string | null;
+    privateNetInterface?: string | null;
+    privateNetAuthRequired?: boolean;
     bindAddresses: string[];
     storageMode: StorageMode;
     lastError: string | null;
   };
   locale: WebLocale;
   botsEnabled: boolean;
+  pluginVersion: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  authRequired: boolean;
+  isLoopback: boolean;
+  locale: WebLocale;
   pluginVersion: string;
 }
 

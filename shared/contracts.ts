@@ -242,9 +242,34 @@ export const memoryWebInfoRpc = defineRpc({
     port: z.number().int(),
     localUrl: z.string().nullable(),
     privateNetUrl: z.string().nullable(),
+    privateNetInterface: z.string().nullable().optional(),
+    privateNetAuthRequired: z.boolean().optional(),
     bindAddresses: z.array(z.string()),
     storageMode: StorageModeSchema,
     lastError: z.string().nullable(),
+  }),
+});
+
+export const memoryWebTokenRpc = defineRpc({
+  name: "memory.web-token",
+  input: z.object({}).strict(),
+  output: z.object({
+    token: z.string(),
+    maskedToken: z.string(),
+    createdAtIso: z.string(),
+    privateNetUnlockUrl: z.string().nullable(),
+  }),
+});
+
+export const memoryWebTokenRotateRpc = defineRpc({
+  name: "memory.web-token-rotate",
+  input: z.object({}).strict(),
+  output: z.object({
+    token: z.string(),
+    maskedToken: z.string(),
+    createdAtIso: z.string(),
+    privateNetUnlockUrl: z.string().nullable(),
+    sessionsRevoked: z.number().int().min(0),
   }),
 });
 

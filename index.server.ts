@@ -17,6 +17,8 @@ import {
   type MemoryStudioSettingsValues,
   memoryUpdateRpc,
   memoryWebInfoRpc,
+  memoryWebTokenRotateRpc,
+  memoryWebTokenRpc,
 } from "./shared/contracts.js";
 import { buildLockedSystemPrompt } from "./shared/handoff-prompt.js";
 import { appendAuditEvent } from "./server/audit-log.js";
@@ -147,6 +149,14 @@ export default function contribute(server: PluginServerContext) {
     webConsole.attachPaseoApi(ctx?.paseo);
     const cfg = await readSettings();
     return webConsole.applySettings(cfg);
+  });
+  server.handle(memoryWebTokenRpc, async (_input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return webConsole.getAccessTokenInfo();
+  });
+  server.handle(memoryWebTokenRotateRpc, async (_input, ctx) => {
+    webConsole.attachPaseoApi(ctx?.paseo);
+    return webConsole.rotateAccessToken();
   });
 
   server.handle(guardStatusRpc, (input, ctx) => {

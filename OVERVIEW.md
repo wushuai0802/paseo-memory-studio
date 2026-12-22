@@ -8,7 +8,7 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
 
 - **Local (`local`, default)**: Zero-configuration persistence inside the plugin data directory using Node's built-in SQLite runtime (`node:sqlite` in WAL mode) with automatic atomic JSON fallback (`memory-store.json`) if SQLite is unavailable.
 - **Self-Hosted HTTP (`self-hosted`)**: Connects to a self-hosted [`mcp-memory-service`](https://github.com/doobidoo/mcp-memory-service) instance using your configured endpoint and API key/bearer credentials.
-- **Cloud (`cloud`, reserved stub)**: Architectural placeholder in v1.0.x with no outbound network requests or telemetry.
+- **Cloud (`cloud`, reserved stub)**: Architectural placeholder in v1.x with no outbound network requests or telemetry.
 
 ## Core Capabilities
 
@@ -20,7 +20,7 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
   - **Clean Relay**: Generates a guided relay instruction for the running session so the agent records final state before starting a fresh window, validated by a summary quality gate with timeline anchor fallback.
   - **Standby vs Continue, Role Charter & Chain Anchoring**: Automatically detects trailing user decisions (switching new tabs to compact `standby` receipt cards with verbatim options and no tool calls), preserves chain-level goals, deduplicated constraints, pinned identity titles (`anchorTitle`), and lossless multiline role charters (`roleCharter`, surviving `resetChain`), tracks the latest relay chain tip, falls back to provider defaults if a pinned model fails validation, and defers archiving still-running source sessions via background idle polling (re-archiving locked old tabs if woken).
   - **Optional Auto-Relay (3 Modes)**: Defaults to prompt-only (`ask`), with optional `critical` (auto-relay at 80% critical line while warning only at 45%) and `auto` (zero-token Fast Extract on idle completed turns) guarded by minimum relay step spacing, consecutive auto-relay cap (`12`, reset on standby or manual handoff), and soft-threshold empty-tab suppression.
-  - **Mobile & Orbit Android Compatibility**: Writes deduplicated `guard-alert` timeline fallback cards (hidden automatically on desktop to avoid duplicates) and strict 3-segment `paseo://h/<serverId>/agent/<agentId>` deep links resolved dynamically at runtime, plus a mobile-friendly Web Studio Handoff Guard console (`?tab=handoff&agentId=<id>`) with zero plaintext tokens embedded in timeline cards.
+  - **Mobile & Orbit Android Compatibility**: Writes deduplicated `guard-alert` timeline fallback cards (hidden automatically on desktop to avoid duplicates) and strict 3-segment `paseo://h/<serverId>/agent/<agentId>` deep links resolved dynamically at runtime, plus a mobile-friendly Web Studio Handoff Guard console (`?tab=handoff&agentId=<id>`) with zero plaintext tokens embedded in timeline cards. For Orbit v2.11+, `guard-alert` cards expose 3 scoped in-plugin RPC action buttons (with 72-hour `expiresAt` protection) and handoff cards expose native `link` buttons with deduplicated summaries, while `guard.action` and `handoff.execute` (including duplicate-click protection) return localized status messages and direct session deep links.
 - **Memory Studio Web Console**: Serves a self-hosted visual workspace console (Mindmap Hub, Project Context Preview & Todo Management, Global Preferences & Structured Pitfalls, Consolidation Cleanup, Mobile Handoff Guard, Path Breaker Tester, and Redacted Audit Log).
 
 ## Privacy & Security Boundaries

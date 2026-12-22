@@ -26,6 +26,7 @@ import {
   type MemoryStudioSettingsValues,
   type PendingHandoff,
   type ResolvedStartMode,
+  type TimelineCardAction,
 } from "../shared/contracts.js";
 import {
   detectPendingUserDecision,
@@ -224,6 +225,7 @@ export interface HandoffExecutionResult {
   archiveDeferred?: boolean;
   modelFallbackUsed?: boolean;
   newAgentDeepLink?: string | null;
+  deepLinkLabel?: string;
   anchorTitle?: string | null;
   hasRoleCharter?: boolean;
 }
@@ -720,6 +722,9 @@ export class HandoffOrchestrator {
       const latest = this.guard.resolveLatestHandoffTarget(input.sourceAgentId);
       const targetId = latest?.agentId ?? existingLock.toAgentId;
       const targetTitle = latest?.title ?? existingLock.toTitle;
+      const serverId = await resolveHostServerId(paseo);
+      const targetDeepLink = buildAgentDeepLink(serverId, targetId);
+      const openNewLabel = t(locale, "Open New Session", "打开新对话");
       return {
         ok: true,
         stage: "already_handed_off",
@@ -729,6 +734,8 @@ export class HandoffOrchestrator {
         memoryHash: existingLock.memoryHash,
         archivePath: existingLock.archivePath,
         sourceArchived: false,
+        newAgentDeepLink: targetDeepLink,
+        ...(targetDeepLink ? { deepLinkLabel: openNewLabel } : {}),
         message: t(
           locale,
           `This session was already handed off to "${targetTitle}".`,
@@ -1440,14 +1447,40 @@ export class HandoffOrchestrator {
     const openNewLabel = t(locale, "Open New Session", "打开新对话");
     const viewSourceLabel = t(locale, "View Source Session", "回看原对话");
     const openConsoleLabel = t(locale, "Open Mobile Console", "打开记忆控制台");
-    const outgoingLinks = [
-      outgoingDeepLink ? `[${openNewLabel}](${outgoingDeepLink})` : "",
-      outgoingWebUrl ? `[${openConsoleLabel}](${outgoingWebUrl})` : "",
-    ].filter(Boolean);
-    const incomingLinks = [
-      incomingDeepLink ? `[${viewSourceLabel}](${incomingDeepLink})` : "",
-      incomingWebUrl ? `[${openConsoleLabel}](${incomingWebUrl})` : "",
-    ].filter(Boolean);
+    const outgoingActions: TimelineCardAction[] = [];
+    if (outgoingDeepLink) {
+      outgoingActions.push({
+        type: "link",
+        label: openNewLabel,
+        url: outgoingDeepLink,
+        style: "primary",
+      });
+    }
+    if (outgoingWebUrl) {
+      outgoingActions.push({
+        type: "link",
+        label: openConsoleLabel,
+        url: outgoingWebUrl,
+        style: "secondary",
+      });
+    }
+    const incomingActions: TimelineCardAction[] = [];
+    if (incomingDeepLink) {
+      incomingActions.push({
+        type: "link",
+        label: viewSourceLabel,
+        url: incomingDeepLink,
+        style: "primary",
+      });
+    }
+    if (incomingWebUrl) {
+      incomingActions.push({
+        type: "link",
+        label: openConsoleLabel,
+        url: incomingWebUrl,
+        style: "secondary",
+      });
+    }
 
     const outgoingData: HandoffTimelineData = {
       direction: "outgoing",
@@ -1463,10 +1496,11 @@ export class HandoffOrchestrator {
       startMode: resolvedStartMode,
       severity: "info",
       title: formatOutgoingHandoffTitle(input.relayRound, input.title, locale),
-      summary: outgoingLinks.length > 0 ? `${metaLine}\n${outgoingLinks.join(" · ")}` : metaLine,
+      summary: metaLine,
       deepLink: outgoingDeepLink ?? undefined,
       linkLabel: outgoingDeepLink ? openNewLabel : undefined,
       webUrl: outgoingWebUrl,
+      ...(outgoingActions.length > 0 ? { actions: outgoingActions } : {}),
     };
     const incomingData: HandoffTimelineData = {
       direction: "incoming",
@@ -1482,10 +1516,11 @@ export class HandoffOrchestrator {
       startMode: resolvedStartMode,
       severity: "info",
       title: t(locale, `Relayed from source · ${sourceTitle}`, `接力自来源会话 · ${sourceTitle}`),
-      summary: incomingLinks.length > 0 ? `${metaLine}\n${incomingLinks.join(" · ")}` : metaLine,
+      summary: metaLine,
       deepLink: incomingDeepLink ?? undefined,
       linkLabel: incomingDeepLink ? viewSourceLabel : undefined,
       webUrl: incomingWebUrl,
+      ...(incomingActions.length > 0 ? { actions: incomingActions } : {}),
     };
 
     await Promise.allSettled([
@@ -1542,6 +1577,7 @@ export class HandoffOrchestrator {
       archiveDeferred,
       modelFallbackUsed,
       newAgentDeepLink: outgoingDeepLink,
+      ...(outgoingDeepLink ? { deepLinkLabel: openNewLabel } : {}),
       anchorTitle: identity.anchorTitle || null,
       hasRoleCharter: Boolean(identity.roleCharter),
       message: t(

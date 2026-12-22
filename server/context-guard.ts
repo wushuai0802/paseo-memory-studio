@@ -12,6 +12,7 @@ import {
   type HandoffTargetRef,
   type MemoryStudioSettingsValues,
   type PendingHandoff,
+  type TimelineCardAction,
   type UsageMetricsSnapshot,
 } from "../shared/contracts.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -822,6 +823,7 @@ export class ContextGuardService {
     this.state.records[agentId] = rec;
     this.saveState(settings.handoffRetentionDays);
 
+    const locale: StudioLocale = settings.locale ?? "en";
     const status = evaluateGuardStatus({
       agentId,
       metrics: rec.lastMetrics,
@@ -829,8 +831,39 @@ export class ContextGuardService {
       settings,
       latestTarget: this.resolveLatestHandoffTarget(agentId),
     });
-    this.emit(status);
-    return status;
+    const messageByAction: Record<typeof action, string> = {
+      snooze: t(
+        locale,
+        `Guard alert snoozed until turn ${rec.snoozedUntilTurn}.`,
+        `已暂缓护栏提醒（延后至第 ${rec.snoozedUntilTurn} 轮后再评估）。`,
+      ),
+      mute: t(
+        locale,
+        "Guard alerts muted for this session.",
+        "已开启本会话护栏免打扰，可随时在控制台恢复。",
+      ),
+      unmute: t(
+        locale,
+        "Guard alerts resumed for this session.",
+        "已恢复本会话护栏提醒。",
+      ),
+      unlock: t(
+        locale,
+        "Session handoff lock cleared.",
+        "已解除本会话交接锁定。",
+      ),
+      cancel_pending: t(
+        locale,
+        "Pending refined handoff cancelled.",
+        "已取消待执行的精炼交接。",
+      ),
+    };
+    const result: AgentGuardStatus = {
+      ...status,
+      message: messageByAction[action],
+    };
+    this.emit(result);
+    return result;
   }
 
   public async onTurnAfter(
@@ -1079,6 +1112,87 @@ export class ContextGuardService {
           `水位 ${pctLabel}（${formatCompactTokens(probed.metrics.contextTokens)}/${winLabel}） · 累计 ${formatCompactTokens(probed.metrics.cumulativeTokens)} · 压缩 ${probed.metrics.compactionCount} 次 · 第 ${probed.metrics.turnCount} 轮`,
         );
 
+        const nowMs = Date.now();
+        const expiresAt = new Date(nowMs + 72 * 3600_000).toISOString();
+        const actions: TimelineCardAction[] =
+          status.level === "critical"
+            ? [
+                {
+                  type: "rpc",
+                  label: t(locale, "Fast Handoff (0-Token)", "零额度快切开新窗"),
+                  method: "handoff.execute",
+                  params: { sourceAgentId: agent.id, mode: "fast" },
+                  style: "primary",
+                  confirmMessage: t(
+                    locale,
+                    "Context is near the limit. Extract a fast summary to shared memory and open a new window immediately (zero extra LLM tokens).",
+                    "上下文已接近上限，将立即快速提取摘要写入共享记忆并创建新窗口（零额外模型额度）。",
+                  ),
+                },
+                {
+                  type: "rpc",
+                  label: t(locale, "Refined Relay", "精炼交接开新窗"),
+                  method: "handoff.execute",
+                  params: { sourceAgentId: agent.id, mode: "refine" },
+                  style: "secondary",
+                  confirmMessage: t(
+                    locale,
+                    "Ask this session to generate a refined handoff summary, then save it and open a new window.",
+                    "将先由当前会话生成精炼交接摘要，完成后自动入库并创建新窗口。",
+                  ),
+                },
+                {
+                  type: "rpc",
+                  label: t(locale, "Snooze", "暂缓"),
+                  method: "guard.action",
+                  params: { agentId: agent.id, action: "snooze" },
+                  style: "secondary",
+                  confirmMessage: t(
+                    locale,
+                    "Snooze context guard alerts for this session for several turns.",
+                    "将暂缓本会话上下文护栏提醒，延后数轮后再评估。",
+                  ),
+                },
+              ]
+            : [
+                {
+                  type: "rpc",
+                  label: t(locale, "Refined Relay", "精炼交接开新窗"),
+                  method: "handoff.execute",
+                  params: { sourceAgentId: agent.id, mode: "refine" },
+                  style: "primary",
+                  confirmMessage: t(
+                    locale,
+                    "Ask this session to write a refined summary to shared memory and open a new relay window.",
+                    "将让当前会话整理精炼摘要写入共享记忆并自动创建新窗口。",
+                  ),
+                },
+                {
+                  type: "rpc",
+                  label: t(locale, "Snooze", "暂缓"),
+                  method: "guard.action",
+                  params: { agentId: agent.id, action: "snooze" },
+                  style: "secondary",
+                  confirmMessage: t(
+                    locale,
+                    "Snooze context guard alerts for this session for several turns.",
+                    "将暂缓本会话上下文护栏提醒，延后数轮后再评估。",
+                  ),
+                },
+                {
+                  type: "rpc",
+                  label: t(locale, "Mute Session", "本会话免打扰"),
+                  method: "guard.action",
+                  params: { agentId: agent.id, action: "mute" },
+                  style: "secondary",
+                  confirmMessage: t(
+                    locale,
+                    "Disable further context guard alerts for this session (can be re-enabled anytime in Console).",
+                    "将关闭本会话后续上下文护栏提醒（可随时在控制台恢复）。",
+                  ),
+                },
+              ];
+
         const alertData: GuardAlertTimelineData = {
           severity: status.level === "critical" ? "error" : "warning",
           level: status.level,
@@ -1109,7 +1223,9 @@ export class ContextGuardService {
           contextPct: probed.metrics.contextPct,
           contextTokens: probed.metrics.contextTokens,
           turnCount: probed.metrics.turnCount,
-          at: new Date().toISOString(),
+          at: new Date(nowMs).toISOString(),
+          expiresAt,
+          actions,
         };
 
         try {

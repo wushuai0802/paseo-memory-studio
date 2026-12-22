@@ -200,6 +200,37 @@ async function invokeSyntheticRequest(
   return { statusCode, headers: resHeaders, rawBody, json };
 }
 
+const METHOD_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SENSITIVE_KEY_RE = /token|secret|password|apikey|cookie|credential/i;
+
+function assertValidCardActions(actions, expectedLength) {
+  assert.ok(Array.isArray(actions), "actions must be an array");
+  assert.equal(actions.length, expectedLength);
+  assert.ok(actions.length <= 3, "Orbit renders at most 3 actions per card");
+  for (const act of actions) {
+    assert.ok(typeof act.label === "string" && act.label.length >= 1 && act.label.length <= 32);
+    if (act.type === "rpc") {
+      assert.match(act.method, METHOD_RE);
+      assert.ok(typeof act.confirmMessage === "string" && act.confirmMessage.trim().length > 0);
+      if (act.params) {
+        for (const key of Object.keys(act.params)) {
+          assert.equal(SENSITIVE_KEY_RE.test(key), false, `Sensitive param key detected: ${key}`);
+        }
+      }
+    } else if (act.type === "link") {
+      assert.ok(typeof act.url === "string" && act.url.length > 0);
+      assert.ok(
+        act.url.startsWith("http://") ||
+          act.url.startsWith("https://") ||
+          hostIdMod.isValidPaseoAgentDeepLink(act.url),
+        `Invalid link button URL: ${act.url}`,
+      );
+    } else {
+      assert.fail(`Unexpected action type: ${act.type}`);
+    }
+  }
+}
+
 describe("Orbit Android compatibility, card polish & authenticated guard APIs", () => {
   it("resolveHostServerId prefers SDK, falls back to server-id file, and returns null when absent", async () => {
     hostIdMod.resetHostServerIdCache();
@@ -320,6 +351,7 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
       assert.equal(mock.appended.length, 1);
       assert.equal(mock.appended[0].entry.kind, "guard-alert");
       const alert = mock.appended[0].entry.data;
+      assert.equal(contractsMod.GuardAlertTimelineDataSchema.safeParse(alert).success, true);
       assert.equal(alert.severity, "warning");
       assert.equal(alert.summary.includes("触发依据："), false);
       assert.equal(alert.summary.includes("http://"), false);
@@ -329,6 +361,23 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
       assert.equal(alert.linkLabel, "在手机控制台整理交接 / 暂缓 / 免打扰");
       assert.equal(notifications.length, 1);
 
+      // Verify warning card native RPC actions and 72h expiresAt
+      assertValidCardActions(alert.actions, 3);
+      assert.deepEqual(
+        alert.actions.map((a) => ({ label: a.label, method: a.method, style: a.style })),
+        [
+          { label: "精炼交接开新窗", method: "handoff.execute", style: "primary" },
+          { label: "暂缓", method: "guard.action", style: "secondary" },
+          { label: "本会话免打扰", method: "guard.action", style: "secondary" },
+        ],
+      );
+      assert.deepEqual(alert.actions[0].params, { sourceAgentId: "ag-g-1", mode: "refine" });
+      assert.deepEqual(alert.actions[1].params, { agentId: "ag-g-1", action: "snooze" });
+      assert.deepEqual(alert.actions[2].params, { agentId: "ag-g-1", action: "mute" });
+      const warnExpiryDelta = Date.parse(alert.expiresAt) - Date.parse(alert.at);
+      assert.ok(Number.isFinite(Date.parse(alert.expiresAt)), "expiresAt must be valid ISO-8601");
+      assert.equal(warnExpiryDelta, 72 * 3600_000);
+
       // Cooldown suppresses duplicate card
       await guard.onTurnAfter(
         { agent: mock.getSnapshot(), turnId: "t2", outcome: { kind: "completed" } },
@@ -337,7 +386,19 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
       );
       assert.equal(mock.appended.length, 1);
 
-      // Handoff emits non-duplicating outgoing title & strict 3-segment deep links
+      // Verify all 5 guard.applyAction responses include concise localized message
+      for (const act of ["snooze", "mute", "unmute", "cancel_pending", "unlock"]) {
+        const actionRes = await guard.applyAction(mock.api, "ag-g-1", act);
+        assert.equal(contractsMod.AgentGuardStatusSchema.safeParse(actionRes).success, true);
+        assert.ok(
+          typeof actionRes.message === "string" &&
+            actionRes.message.trim().length > 0 &&
+            actionRes.message.length <= 180,
+          `guard.action(${act}) must return non-empty message <= 180 chars`,
+        );
+      }
+
+      // Handoff emits non-duplicating outgoing title, strict 3-segment deep links, P0 link actions & clean summary
       const res = await orch.executeHandoff(mock.api, {
         sourceAgentId: "ag-g-1",
         mode: "fast",
@@ -346,9 +407,120 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
       });
       assert.equal(res.ok, true);
       assert.equal(hostIdMod.isValidPaseoAgentDeepLink(res.newAgentDeepLink), true);
+      assert.equal(res.deepLinkLabel, "打开新对话");
       const outCard = mock.appended.find((x) => x.entry.data.direction === "outgoing")?.entry.data;
+      const inCard = mock.appended.find((x) => x.entry.data.direction === "incoming")?.entry.data;
+      assert.ok(outCard && inCard);
+      assert.equal(contractsMod.HandoffTimelineDataSchema.safeParse(outCard).success, true);
+      assert.equal(contractsMod.HandoffTimelineDataSchema.safeParse(inCard).success, true);
       assert.equal(outCard.title, "已交接 · 接力#1：继续改造");
       assert.equal(outCard.deepLink, res.newAgentDeepLink);
+      assert.equal(outCard.summary.includes("["), false);
+      assert.equal(outCard.summary.includes("http://"), false);
+      assert.equal(outCard.summary.includes("paseo://"), false);
+      assert.equal(inCard.summary.includes("["), false);
+      assert.equal(inCard.summary.includes("http://"), false);
+      assert.equal(inCard.summary.includes("paseo://"), false);
+
+      assertValidCardActions(outCard.actions, 2);
+      assert.deepEqual(
+        outCard.actions.map((a) => ({ label: a.label, style: a.style, type: a.type })),
+        [
+          { label: "打开新对话", style: "primary", type: "link" },
+          { label: "打开记忆控制台", style: "secondary", type: "link" },
+        ],
+      );
+      assert.equal(outCard.actions[0].url, res.newAgentDeepLink);
+
+      assertValidCardActions(inCard.actions, 2);
+      assert.deepEqual(
+        inCard.actions.map((a) => ({ label: a.label, style: a.style, type: a.type })),
+        [
+          { label: "回看原对话", style: "primary", type: "link" },
+          { label: "打开记忆控制台", style: "secondary", type: "link" },
+        ],
+      );
+      assert.equal(hostIdMod.isValidPaseoAgentDeepLink(inCard.actions[0].url), true);
+
+      // already_handed_off returns strict 3-segment newAgentDeepLink and deepLinkLabel
+      const dupRes = await orch.executeHandoff(mock.api, {
+        sourceAgentId: "ag-g-1",
+        mode: "fast",
+        title: "接力#1：继续改造",
+        archiveSource: false,
+      });
+      assert.equal(dupRes.ok, true);
+      assert.equal(dupRes.stage, "already_handed_off");
+      assert.equal(dupRes.newAgentDeepLink, res.newAgentDeepLink);
+      assert.equal(dupRes.deepLinkLabel, "打开新对话");
+    } finally {
+      guard.dispose();
+      storageMod.closeLocalStorageProviders();
+    }
+  });
+
+  it("emits English critical guard-alert card with 3 prioritized native RPC actions", async () => {
+    hostIdMod.resetHostServerIdCache();
+    const dataDir = mkdtempSync(join(tmpdir(), "ms-orbit-crit-"));
+    tempDirs.push(dataDir);
+    const settings = makeSettings({
+      locale: "en",
+      handoffGuardEnabled: true,
+      guardContextPctThreshold: 45,
+      guardCriticalPct: 80,
+      guardCriticalTiers: [80, 88, 93],
+      guardCooldownTurns: 5,
+      handoffTimelineGuardAlerts: true,
+      handoffAutoMode: "ask",
+    });
+
+    const guard = new guardMod.ContextGuardService({
+      dataDir,
+      getSettings: async () => settings,
+      getWebConsoleBaseUrl: () => "http://100.64.0.9:6768/",
+    });
+    try {
+      const mock = makeMockPaseo({
+        serverId: "srv_orbit_crit",
+        snapshot: makeAgentSnapshot({
+          id: "ag-crit-1",
+          lastUsage: {
+            inputTokens: 10000,
+            cachedInputTokens: 0,
+            outputTokens: 500,
+            contextWindowUsedTokens: 170000,
+            contextWindowMaxTokens: 200000,
+          },
+        }),
+      });
+      await guard.onTurnAfter(
+        { agent: mock.getSnapshot(), turnId: "t1", outcome: { kind: "completed" } },
+        { paseo: mock.api },
+        async () => {},
+      );
+      assert.equal(mock.appended.length, 1);
+      const alert = mock.appended[0].entry.data;
+      assert.equal(contractsMod.GuardAlertTimelineDataSchema.safeParse(alert).success, true);
+      assert.equal(alert.level, "critical");
+      assert.equal(alert.severity, "error");
+      assertValidCardActions(alert.actions, 3);
+      assert.deepEqual(
+        alert.actions.map((a) => ({ label: a.label, method: a.method, style: a.style })),
+        [
+          { label: "Fast Handoff (0-Token)", method: "handoff.execute", style: "primary" },
+          { label: "Refined Relay", method: "handoff.execute", style: "secondary" },
+          { label: "Snooze", method: "guard.action", style: "secondary" },
+        ],
+      );
+      assert.deepEqual(alert.actions[0].params, { sourceAgentId: "ag-crit-1", mode: "fast" });
+      assert.deepEqual(alert.actions[1].params, { sourceAgentId: "ag-crit-1", mode: "refine" });
+      assert.deepEqual(alert.actions[2].params, { agentId: "ag-crit-1", action: "snooze" });
+      const critExpiryDelta = Date.parse(alert.expiresAt) - Date.parse(alert.at);
+      assert.equal(critExpiryDelta, 72 * 3600_000);
+      assert.equal(alert.url.includes("#token"), false);
+
+      const snoozeRes = await guard.applyAction(mock.api, "ag-crit-1", "snooze");
+      assert.match(snoozeRes.message, /snoozed/i);
     } finally {
       guard.dispose();
       storageMod.closeLocalStorageProviders();

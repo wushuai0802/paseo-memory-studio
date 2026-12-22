@@ -385,6 +385,7 @@ export const AgentGuardStatusSchema = z.object({
   pendingArchive: z.boolean().optional(),
   chainAnchor: HandoffChainAnchorSchema.nullable().optional(),
   latestTarget: HandoffTargetRefSchema.nullable().optional(),
+  message: z.string().optional(),
 });
 export type AgentGuardStatus = z.infer<typeof AgentGuardStatusSchema>;
 
@@ -475,10 +476,35 @@ export const handoffExecuteRpc = defineRpc({
     archiveDeferred: z.boolean().optional(),
     modelFallbackUsed: z.boolean().optional(),
     newAgentDeepLink: z.string().nullable().optional(),
+    deepLinkLabel: z.string().optional(),
     anchorTitle: z.string().nullable().optional(),
     hasRoleCharter: z.boolean().optional(),
   }),
 });
+
+export const TimelineCardLinkActionSchema = z.object({
+  type: z.literal("link"),
+  label: z.string().min(1).max(32),
+  url: z.string().min(1),
+  style: z.enum(["primary", "secondary"]).optional(),
+  expiresAt: z.string().optional(),
+});
+
+export const TimelineCardRpcActionSchema = z.object({
+  type: z.literal("rpc"),
+  label: z.string().min(1).max(32),
+  method: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/),
+  params: z.record(z.string(), z.unknown()).optional(),
+  confirmMessage: z.string().optional(),
+  style: z.enum(["primary", "secondary"]).optional(),
+  expiresAt: z.string().optional(),
+});
+
+export const TimelineCardActionSchema = z.discriminatedUnion("type", [
+  TimelineCardLinkActionSchema,
+  TimelineCardRpcActionSchema,
+]);
+export type TimelineCardAction = z.infer<typeof TimelineCardActionSchema>;
 
 export const HANDOFF_TIMELINE_KIND = "memory-studio-handoff";
 export const HANDOFF_TIMELINE_VERSION = 1;
@@ -503,6 +529,8 @@ export const HandoffTimelineDataSchema = z.object({
   linkLabel: z.string().optional(),
   webUrl: z.string().nullable().optional(),
   severity: z.enum(["info", "warning", "error"]).optional(),
+  actions: z.array(TimelineCardActionSchema).optional(),
+  expiresAt: z.string().optional(),
 });
 export type HandoffTimelineData = z.infer<typeof HandoffTimelineDataSchema>;
 
@@ -523,5 +551,7 @@ export const GuardAlertTimelineDataSchema = z.object({
   contextTokens: z.number().nullable().optional(),
   turnCount: z.number().nullable().optional(),
   at: z.string(),
+  actions: z.array(TimelineCardActionSchema).optional(),
+  expiresAt: z.string().optional(),
 });
 export type GuardAlertTimelineData = z.infer<typeof GuardAlertTimelineDataSchema>;

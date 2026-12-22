@@ -1,4 +1,5 @@
 import {
+  ArrowRightLeft,
   BookOpen,
   Command as CommandIcon,
   Database,
@@ -39,12 +40,36 @@ import type {
 } from "./types";
 import { CleanupAndGuardView } from "./views/CleanupAndGuardView";
 import { HabitsView } from "./views/HabitsView";
+import { HandoffGuardView } from "./views/HandoffGuardView";
 import { HubView } from "./views/HubView";
 import { ProjectsView } from "./views/ProjectsView";
 
 const DENSITY_KEY = "memory-studio-density";
 const THEME_KEY = "memory-studio-theme";
 const DENSITY_ORDER: FontDensity[] = ["compact", "comfortable", "large"];
+
+function readInitialRouteParams(): { view: MainView; agentId: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
+    const rawAgentId = (params.get("agentId") ?? "").trim() || null;
+    if (
+      rawTab === "hub" ||
+      rawTab === "projects" ||
+      rawTab === "habits" ||
+      rawTab === "cleanup" ||
+      rawTab === "handoff"
+    ) {
+      return { view: rawTab, agentId: rawAgentId };
+    }
+    if (rawAgentId) {
+      return { view: "handoff", agentId: rawAgentId };
+    }
+  } catch {
+    // ignore URL parse errors
+  }
+  return { view: "hub", agentId: null };
+}
 
 function consumeHashAccessToken(): string | null {
   try {
@@ -80,7 +105,9 @@ export default function App() {
     }
   });
 
-  const [view, setView] = useState<MainView>("hub");
+  const initialRoute = useMemo(() => readInitialRouteParams(), []);
+  const [view, setView] = useState<MainView>(initialRoute.view);
+  const [handoffAgentId] = useState<string | null>(initialRoute.agentId);
   const [selectedProjectSlug, setSelectedProjectSlug] = useState<string | null>(null);
   const [cleanupStoreFilter, setCleanupStoreFilter] = useState<string>("all");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -134,6 +161,7 @@ export default function App() {
       if (e.key === "2") setView("projects");
       if (e.key === "3") setView("habits");
       if (e.key === "4") setView("cleanup");
+      if (e.key === "5") setView("handoff");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -468,6 +496,7 @@ export default function App() {
               { id: "projects", icon: FolderGit2, en: "Projects", zh: "项目待办" },
               { id: "habits", icon: BookOpen, en: "Habits", zh: "习惯避坑" },
               { id: "cleanup", icon: ShieldAlert, en: "Cleanup & Guard", zh: "检索审计" },
+              { id: "handoff", icon: ArrowRightLeft, en: "Handoff", zh: "交接护栏" },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -621,6 +650,20 @@ export default function App() {
               knownStores={knownStores}
               initialStoreFilter={cleanupStoreFilter}
               onChanged={() => void refreshAll(true)}
+            />
+          </div>
+        )}
+
+        {view === "handoff" && (
+          <div className="h-full overflow-y-auto">
+            <HandoffGuardView
+              locale={locale}
+              initialAgentId={handoffAgentId}
+              knownStores={knownStores}
+              onUnauthorized={() => {
+                setAuthRequired(true);
+                setAuthState("locked");
+              }}
             />
           </div>
         )}

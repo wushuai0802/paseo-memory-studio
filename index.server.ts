@@ -89,88 +89,99 @@ export default function contribute(server: PluginServerContext) {
     return makeDefaultSettings();
   };
 
+  let webConsole: MemoryWebConsoleServer | null = null;
+  const getWebConsoleBaseUrl = (): string | null => {
+    const info = webConsole?.getInfo();
+    return info?.privateNetUrl ?? info?.localUrl ?? null;
+  };
+
   const guard = new ContextGuardService({
     getSettings: readSettings,
     notifications: server.notifications,
+    getWebConsoleBaseUrl,
   });
 
   const orchestrator = new HandoffOrchestrator({
     guard,
     getSettings: readSettings,
+    getWebConsoleBaseUrl,
   });
 
-  const webConsole = new MemoryWebConsoleServer({
+  const activeWebConsole = new MemoryWebConsoleServer({
     getSettings: readSettings,
+    guard,
+    orchestrator,
   });
+  webConsole = activeWebConsole;
 
-  void readSettings().then((cfg) => webConsole.applySettings(cfg));
+  void readSettings().then((cfg) => activeWebConsole.applySettings(cfg));
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
     if (state.status === "ready") {
       const parsed = memoryStudioSettingsSchema.safeParse(state.values);
       if (parsed.success) {
-        void webConsole.applySettings(parsed.data);
+        void activeWebConsole.applySettings(parsed.data);
       }
     }
   });
 
   server.handle(memoryHealthRpc, (_input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryHealth(readSettings);
   });
   server.handle(memoryResolveScopeRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryResolveScope(input, readSettings);
   });
   server.handle(memorySearchRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemorySearch(input, readSettings);
   });
   server.handle(memoryContextRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryContext(input, readSettings);
   });
   server.handle(memoryStoreRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryStore(input, readSettings);
   });
   server.handle(memoryUpdateRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryUpdate(input, readSettings);
   });
   server.handle(memoryArchiveRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryArchive(input, readSettings);
   });
   server.handle(memoryCandidatesRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return handleMemoryCandidates(input, readSettings);
   });
   server.handle(memoryWebInfoRpc, async (_input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     const cfg = await readSettings();
-    return webConsole.applySettings(cfg);
+    return activeWebConsole.applySettings(cfg);
   });
   server.handle(memoryWebTokenRpc, async (_input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
-    return webConsole.getAccessTokenInfo();
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
+    return activeWebConsole.getAccessTokenInfo();
   });
   server.handle(memoryWebTokenRotateRpc, async (_input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
-    return webConsole.rotateAccessToken();
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
+    return activeWebConsole.rotateAccessToken();
   });
 
   server.handle(guardStatusRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return guard.getStatus(ctx.paseo, input.agentId, { refresh: input.refresh });
   });
 
   server.handle(guardActionRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return guard.applyAction(ctx.paseo, input.agentId, input.action, input.snoozeTurns);
   });
 
   server.handle(guardSubscribe, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     if (ctx.signal.aborted) {
       return () => {};
     }
@@ -195,16 +206,17 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(handoffOptionsRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return orchestrator.getOptions(ctx.paseo, input.agentId);
   });
 
   server.handle(handoffExecuteRpc, (input, ctx) => {
-    webConsole.attachPaseoApi(ctx?.paseo);
+    activeWebConsole.attachPaseoApi(ctx?.paseo);
     return orchestrator.executeHandoff(ctx.paseo, input);
   });
 
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
+    activeWebConsole.attachPaseoApi(context?.paseo);
     if (
       request.background ||
       request.purpose === "history" ||
@@ -304,7 +316,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, context) => {
-    webConsole.attachPaseoApi(context?.paseo);
+    activeWebConsole.attachPaseoApi(context?.paseo);
     await guard.onTurnAfter(
       payload,
       context,
@@ -317,13 +329,15 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  const removeArchiveAfterHook = server.addHook("agent.archive.after", async (payload) => {
+  const removeArchiveAfterHook = server.addHook("agent.archive.after", async (payload, context) => {
+    activeWebConsole.attachPaseoApi(context?.paseo);
     await guard.onArchiveAfter(payload.agent.id);
   });
 
   return () => {
     unsubscribeSettings();
-    void webConsole.stop();
+    guard.dispose();
+    void activeWebConsole.stop();
     closeLocalStorageProviders();
     removeArchiveAfterHook();
     removeTurnAfterHook();

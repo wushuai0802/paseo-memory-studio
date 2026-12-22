@@ -1,5 +1,6 @@
 import { Command } from "cmdk";
 import {
+  ArrowRightLeft,
   BookOpen,
   FolderGit2,
   Languages,
@@ -218,6 +219,19 @@ export function CommandPalette({
               {pick(locale, "Cleanup & Security Guard", "记忆检索归档与防泄漏审计")}
             </span>
             <kbd className="text-xs text-[var(--text-muted)]">4</kbd>
+          </Command.Item>
+          <Command.Item
+            value="view handoff guard relay orbit mobile"
+            onSelect={() => {
+              onNavigate("handoff");
+              onOpenChange(false);
+            }}
+          >
+            <span className="flex items-center gap-2">
+              <ArrowRightLeft className="h-4 w-4 text-[var(--accent)]" />
+              {pick(locale, "Handoff Guard & Relay", "交接护栏与一键开新窗")}
+            </span>
+            <kbd className="text-xs text-[var(--text-muted)]">5</kbd>
           </Command.Item>
         </Command.Group>
 

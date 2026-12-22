@@ -189,6 +189,14 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
 
   const handoffAutoModeOptions = [
     { label: t(locale, "Prompt only (Default)", "仅弹窗提醒（默认）"), value: "ask" },
+    {
+      label: t(
+        locale,
+        "Auto-relay on critical only (80% auto, 45% prompt)",
+        "仅危险线自动接力（80% 自动，45% 仅提醒）",
+      ),
+      value: "critical",
+    },
     { label: t(locale, "Auto-relay on idle (0-token Fast Extract)", "空闲时自动零额度接力"), value: "auto" },
   ];
 
@@ -477,6 +485,40 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             }
           />
           <SettingsSwitch
+            label={t(
+              locale,
+              "Write mobile timeline guard alerts (Orbit compatible)",
+              "在时间线写入移动端护栏卡片（Orbit 可见）",
+            )}
+            hint={t(
+              locale,
+              "Hidden on desktop to avoid duplicates; mobile Orbit clients render native warning/critical cards with console links.",
+              "桌面端自动隐藏避免与底部卡片重复；手机 Orbit 客户端会原生渲染橙/红提醒与控制台直达链接。",
+            )}
+            value={values.handoffTimelineGuardAlerts}
+            disabled={saving || !values.handoffGuardEnabled}
+            onValueChange={(handoffTimelineGuardAlerts) =>
+              void patchValues({ handoffTimelineGuardAlerts })
+            }
+          />
+          <SettingsSwitch
+            label={t(
+              locale,
+              "Send notification on first warning threshold",
+              "软阈值首次触发时发送系统通知",
+            )}
+            hint={t(
+              locale,
+              "Off by default to avoid noise; sends one notification when entering the warning tier.",
+              "默认关闭避免桌面端打扰；开启后进入提醒档位时会额外推送 1 次轻提醒（Orbit 可点击直达）。",
+            )}
+            value={values.handoffNotifyOnWarning}
+            disabled={saving || !values.handoffGuardEnabled}
+            onValueChange={(handoffNotifyOnWarning) =>
+              void patchValues({ handoffNotifyOnWarning })
+            }
+          />
+          <SettingsSwitch
             label={t(locale, "Send notification on critical threshold", "突破危险水位时发送系统通知")}
             value={values.handoffNotifyOnCritical}
             disabled={saving || !values.handoffGuardEnabled}
@@ -515,7 +557,9 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             options={handoffAutoModeOptions}
             disabled={saving || !values.handoffGuardEnabled}
             onValueChange={(v) =>
-              void patchValues({ handoffAutoMode: v === "auto" ? "auto" : "ask" })
+              void patchValues({
+                handoffAutoMode: v === "auto" || v === "critical" ? v : "ask",
+              })
             }
           />
           <SettingsSelect
@@ -527,7 +571,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             )}
             value={String(values.handoffMaxAutoRelayRounds)}
             options={maxAutoRoundsOptions}
-            disabled={saving || !values.handoffGuardEnabled || values.handoffAutoMode !== "auto"}
+            disabled={saving || !values.handoffGuardEnabled || values.handoffAutoMode === "ask"}
             onValueChange={(v) => void patchValues({ handoffMaxAutoRelayRounds: Number(v) })}
           />
           <SettingsSwitch

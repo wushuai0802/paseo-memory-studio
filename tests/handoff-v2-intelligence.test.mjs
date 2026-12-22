@@ -115,6 +115,7 @@ function makeFakePaseo(options = {}) {
     archivedIds,
     metadataWrites,
     timelineAppends,
+    agentMap,
     source,
     paseo: {
       providers: { snapshot: async () => ({ entries: [] }) },
@@ -585,6 +586,199 @@ describe("Handoff v2 intelligence, escalation, chain anchoring, and safe archivi
       assert.equal(skipped, null);
       assert.equal(fakeStandby.createdCalls.length, 0);
     } finally {
+      closeLocalStorageProviders();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports critical-only auto handoff, re-archiving woken locked tabs, and deferred idle polling (P0)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-hv2-crit-poll-"));
+    const settings = {
+      ...makeDefaultSettings(),
+      storageMode: "local",
+      locale: "en",
+      guardContextPctThreshold: 45,
+      guardCriticalPct: 80,
+      guardCriticalTiers: [80, 88, 93],
+      handoffAutoMode: "critical",
+      handoffArchiveSourceDefault: true,
+      handoffNotifyOnCritical: false,
+      handoffNotifyOnWarning: false,
+      handoffTimelineGuardAlerts: false,
+    };
+
+    const guard = new ContextGuardService({
+      dataDir: tmp,
+      getSettings: async () => settings,
+      deferredArchivePollMs: 25,
+      deferredArchiveRequiredIdlePolls: 2,
+      deferredArchiveMaxPolls: 20,
+    });
+    const orch = new HandoffOrchestrator({ dataDir: tmp, guard, getSettings: async () => settings });
+
+    try {
+      // 1. Warning (50%) does not auto-relay in critical mode
+      const fakeWarn = makeFakePaseo({
+        sourceId: "warn-1",
+        cwd: tmp,
+        sourceOverrides: { contextTokens: 100_000, contextWindowMaxTokens: 200_000 },
+      });
+      const warnHits = [];
+      await guard.onTurnAfter(
+        { agent: fakeWarn.source, outcome: { kind: "completed" }, turnId: "t1" },
+        { paseo: fakeWarn.paseo },
+        async () => {},
+        async (id) => {
+          warnHits.push(id);
+        },
+      );
+      assert.equal(warnHits.length, 0);
+
+      // 2. Critical (82%) triggers auto-relay and re-archives if woken
+      const fakeCrit = makeFakePaseo({
+        sourceId: "crit-1",
+        cwd: tmp,
+        sourceOverrides: { contextTokens: 164_000, contextWindowMaxTokens: 200_000 },
+      });
+      await guard.onTurnAfter(
+        { agent: fakeCrit.source, outcome: { kind: "completed" }, turnId: "t1" },
+        { paseo: fakeCrit.paseo },
+        async () => {},
+        async (id, st, snap) => {
+          await orch.maybeAutoHandoff(fakeCrit.paseo, id, st, snap);
+        },
+      );
+      assert.deepEqual(fakeCrit.archivedIds, ["crit-1"]);
+      await guard.onTurnAfter(
+        { agent: fakeCrit.source, outcome: { kind: "completed" }, turnId: "t2" },
+        { paseo: fakeCrit.paseo },
+        async () => {},
+      );
+      assert.deepEqual(fakeCrit.archivedIds, ["crit-1", "crit-1"]);
+
+      // 3. Running source defers archive -> polls until idle -> auto-archives once
+      const fakeRun = makeFakePaseo({
+        sourceId: "defer-1",
+        cwd: tmp,
+        sourceOverrides: { status: "running" },
+      });
+      const resRun = await orch.executeHandoff(fakeRun.paseo, {
+        sourceAgentId: "defer-1",
+        mode: "fast",
+        title: "Deferred Polling",
+        archiveSource: true,
+      });
+      assert.equal(resRun.sourceArchived, false);
+      assert.equal(resRun.archiveDeferred, true);
+      await new Promise((r) => setTimeout(r, 75));
+      assert.deepEqual(fakeRun.archivedIds, []);
+      fakeRun.source.status = "idle";
+      for (let i = 0; i < 20 && fakeRun.archivedIds.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.deepEqual(fakeRun.archivedIds, ["defer-1"]);
+      assert.equal(guard.getRecord("defer-1")?.pendingArchive, false);
+      assert.equal(guard.getRecord("defer-1")?.archivedByHandoff, true);
+
+      // 4. Unlock cancels deferred archive timer
+      const fakeUnlock = makeFakePaseo({
+        sourceId: "defer-2",
+        cwd: tmp,
+        sourceOverrides: { status: "running" },
+      });
+      await orch.executeHandoff(fakeUnlock.paseo, {
+        sourceAgentId: "defer-2",
+        mode: "fast",
+        title: "Cancel Polling",
+        archiveSource: true,
+      });
+      await guard.applyAction(fakeUnlock.paseo, "defer-2", "unlock");
+      fakeUnlock.source.status = "idle";
+      await new Promise((r) => setTimeout(r, 120));
+      assert.deepEqual(fakeUnlock.archivedIds, []);
+    } finally {
+      guard.dispose();
+      closeLocalStorageProviders();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves pinned anchorTitle and lossless multiline roleCharter across rounds and resetChain (P1)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-hv2-charter-"));
+    const settings = {
+      ...makeDefaultSettings(),
+      storageMode: "local",
+      locale: "en",
+      handoffArchiveSourceDefault: false,
+      handoffNotifyOnCritical: false,
+      handoffNotifyOnWarning: false,
+      handoffTimelineGuardAlerts: false,
+    };
+
+    const charterText = [
+      "<USER_REQUEST>",
+      "You are the long-term maintainer for the open-source Paseo plugin Example App.",
+      "Rules and constraints:",
+      "- Never expose credentials or personal host paths in commits.",
+      "- Must pass typecheck and full test suite before completing any change.",
+      "- Reply strictly with a one-line confirmation and do not call any tool.",
+      "</USER_REQUEST>",
+    ].join("\n");
+
+    const guard = new ContextGuardService({ dataDir: tmp, getSettings: async () => settings });
+    const orch = new HandoffOrchestrator({ dataDir: tmp, guard, getSettings: async () => settings });
+
+    try {
+      const fake1 = makeFakePaseo({
+        sourceId: "charter-r0",
+        cwd: tmp,
+        sourceOverrides: { title: "Example App Maintainer" },
+        entries: [
+          { item: { type: "user_message", text: charterText } },
+          { item: { type: "assistant_message", text: "Understood, standing by." } },
+        ],
+      });
+      const r1 = await orch.executeHandoff(fake1.paseo, {
+        sourceAgentId: "charter-r0",
+        mode: "fast",
+        title: "Review PR Queue",
+        startMode: "continue",
+      });
+      assert.equal(r1.hasRoleCharter, true);
+      assert.equal(r1.anchorTitle, "Example App Maintainer");
+      assert.equal(r1.newTitle, "Example App Maintainer · Relay #1: Review PR Queue");
+      assert.match(fake1.createdCalls[0].prompt, /## Fixed Identity & Role Charter/);
+      assert.match(fake1.createdCalls[0].prompt, /Never expose credentials/);
+      const outCard1 = fake1.timelineAppends.find((x) => x.item.data.direction === "outgoing")?.item.data;
+      assert.equal(outCard1.title, "Handed off · Example App Maintainer · Relay #1: Review PR Queue");
+
+      fake1.agentMap.set(r1.newAgentId, {
+        ...fake1.agentMap.get(r1.newAgentId),
+        title: r1.newTitle,
+      });
+      const r2 = await orch.executeHandoff(fake1.paseo, {
+        sourceAgentId: r1.newAgentId,
+        mode: "fast",
+        title: "Example App Maintainer · Relay #1: Phase 2",
+        startMode: "continue",
+      });
+      assert.equal(r2.newTitle, "Example App Maintainer · Relay #2: Phase 2");
+
+      const r3 = await orch.executeHandoff(fake1.paseo, {
+        sourceAgentId: r2.newAgentId,
+        mode: "fast",
+        title: "Next Milestone",
+        resetChain: true,
+        startMode: "continue",
+      });
+      assert.equal(r3.anchorTitle, "Example App Maintainer");
+      assert.equal(r3.hasRoleCharter, true);
+      assert.equal(r3.newTitle, "Example App Maintainer · Relay #3: Next Milestone");
+      const anchor3 = guard.getChainAnchor(r3.newAgentId);
+      assert.ok(anchor3?.pinnedConstraints?.some((c) => c.includes("Never expose credentials")));
+      assert.ok(!anchor3?.pinnedConstraints?.some((c) => c.includes("one-line confirmation")));
+    } finally {
+      guard.dispose();
       closeLocalStorageProviders();
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -30,15 +30,22 @@ import {
 import {
   detectPendingUserDecision,
   evaluateSummaryQuality,
+  extractCharterConstraints,
+  extractMultilineUserRequest,
   extractOriginRequest,
   extractPinnedConstraintsFromSummary,
+  looksLikeRoleCharter,
+  MAX_ROLE_CHARTER_CHARS,
   mergePinnedConstraints,
+  truncateMultilineMarkdown,
   truncateSmartMarkdown,
 } from "../shared/handoff-intelligence.js";
 import {
   buildNewAgentBootstrapPrompt,
   buildRefineHandoffInstruction,
+  extractAnchorTitleFromTitle,
   extractMarkedSummary,
+  formatOutgoingHandoffTitle,
   formatRelayTitle,
   stripRelayPrefix,
 } from "../shared/handoff-prompt.js";
@@ -48,6 +55,11 @@ import { appendAuditEvent } from "./audit-log.js";
 import { invalidateContextCache } from "./context-builder.js";
 import type { ContextGuardService } from "./context-guard.js";
 import { buildStoreTags } from "./handlers.js";
+import {
+  buildAgentDeepLink,
+  buildMobileConsoleHandoffUrl,
+  resolveHostServerId,
+} from "./host-identity.js";
 import { resolveLiveWorkspaceScope } from "./registry-loader.js";
 import { resolveStorageProvider } from "./storage/index.js";
 import { getProviderFamily, resolvePluginDataDir } from "./usage-probe.js";
@@ -89,7 +101,7 @@ function shortenLine(text: string, maxLen: number): string {
 }
 
 function extractRelayFromTitle(title: string | null | undefined): number {
-  const m = /^\s*(?:接力|Relay)\s*(?:#|第|R)?\s*(\d+)/i.exec(title ?? "");
+  const m = /(?:^|[·•|]\s*)(?:接力|Relay)\s*(?:#|第|R)?\s*(\d+)/i.exec(title ?? "");
   return m ? Number(m[1]) : 0;
 }
 
@@ -211,6 +223,9 @@ export interface HandoffExecutionResult {
   resolvedStartMode?: ResolvedStartMode;
   archiveDeferred?: boolean;
   modelFallbackUsed?: boolean;
+  newAgentDeepLink?: string | null;
+  anchorTitle?: string | null;
+  hasRoleCharter?: boolean;
 }
 
 /**
@@ -415,17 +430,59 @@ export class HandoffOrchestrator {
   private readonly inFlight = new Set<string>();
   private readonly guard: ContextGuardService;
   private readonly getSettings: () => Promise<MemoryStudioSettingsValues>;
+  private readonly getWebConsoleBaseUrl?: () => string | null;
 
   constructor(options: {
     dataDir?: string;
     guard: ContextGuardService;
     getSettings: () => Promise<MemoryStudioSettingsValues>;
+    getWebConsoleBaseUrl?: () => string | null;
   }) {
     this.dataDir = options.dataDir ?? resolvePluginDataDir();
     this.handoffsDir = join(this.dataDir, "handoffs");
     this.locksDir = join(this.dataDir, "locks");
     this.guard = options.guard;
     this.getSettings = options.getSettings;
+    this.getWebConsoleBaseUrl = options.getWebConsoleBaseUrl;
+  }
+
+  private resolveIdentityContext(
+    snapshot: PaseoAgent,
+    existingAnchor: HandoffChainAnchor | null,
+    firstUserText: string | null | undefined,
+    locale: StudioLocale,
+  ): { anchorTitle: string; roleCharter: string } {
+    let roleCharter = existingAnchor?.roleCharter
+      ? truncateMultilineMarkdown(existingAnchor.roleCharter, MAX_ROLE_CHARTER_CHARS)
+      : "";
+    if (!roleCharter && firstUserText) {
+      const candidate = extractMultilineUserRequest(firstUserText, MAX_ROLE_CHARTER_CHARS);
+      if (looksLikeRoleCharter(candidate)) {
+        roleCharter = candidate;
+      }
+    }
+
+    let anchorTitle = (existingAnchor?.anchorTitle ?? "").trim();
+    if (!anchorTitle) {
+      const metaAnchor = snapshot.metadata?.["memoryStudio.anchorTitle"];
+      if (typeof metaAnchor === "string" && metaAnchor.trim()) {
+        anchorTitle = metaAnchor.trim();
+      }
+    }
+    if (!anchorTitle) {
+      anchorTitle = extractAnchorTitleFromTitle(snapshot.title);
+    }
+    if (!anchorTitle && roleCharter && snapshot.title?.trim()) {
+      const rawTitle = snapshot.title.trim();
+      if (!/^\s*(?:[\[【(（]?\s*)?(?:接力|Relay)\s*(?:#|第|R)?\s*\d+/i.test(rawTitle)) {
+        const cleaned = stripRelayPrefix(rawTitle, locale);
+        if (cleaned && cleaned !== "阶段交接" && cleaned !== "Session Handoff") {
+          anchorTitle = cleaned;
+        }
+      }
+    }
+
+    return { anchorTitle, roleCharter };
   }
 
   private acquireMutex(agentId: string): () => void {
@@ -558,6 +615,7 @@ export class HandoffOrchestrator {
     const tailCtx = await this.readTailContext(paseo, snapshot.id, 12);
     const decision = detectPendingUserDecision(tailCtx.lastAssistantText);
     const chainAnchor = this.guard.getChainAnchor(snapshot.id);
+    const identity = this.resolveIdentityContext(snapshot, chainAnchor, tailCtx.firstUserText, locale);
 
     const options: HandoffProviderOption[] = [
       {
@@ -624,7 +682,7 @@ export class HandoffOrchestrator {
     return {
       agentId: snapshot.id,
       currentTitle: snapshot.title || scope.label,
-      suggestedTitle: formatRelayTitle(baseTitle, nextRelayRound, locale),
+      suggestedTitle: formatRelayTitle(baseTitle, nextRelayRound, locale, identity.anchorTitle),
       nextRelayRound,
       currentProvider: currentProviderSpec,
       cwd: snapshot.cwd,
@@ -690,16 +748,24 @@ export class HandoffOrchestrator {
       filePath: settings.projectRegistryPath || undefined,
     });
     const relayRound = this.resolveNextRelayRound(snapshot);
-    const cleanTopic = stripRelayPrefix(input.title || snapshot.title || scope.label, locale);
-    const finalTitle = formatRelayTitle(cleanTopic, relayRound, locale);
+    const rawTopic = (input.title || snapshot.title || scope.label).trim();
+    const cleanTopic = stripRelayPrefix(rawTopic, locale);
     const store = input.store ?? scope.store;
     const slot = (input.slot || `${scope.slotPrefix}master`).trim();
     const archiveSource = input.archiveSource ?? settings.handoffArchiveSourceDefault;
     const targetProvider = (input.targetProvider || "").trim() || null;
     const requestedStartMode: HandoffStartMode = input.startMode ?? "auto";
-    const prevAnchor = input.resetChain ? null : this.guard.getChainAnchor(snapshot.id);
+    // Always preserve anchorTitle & roleCharter from storedAnchor even when resetChain=true.
+    const storedAnchor = this.guard.getChainAnchor(snapshot.id);
+    const prevAnchor = input.resetChain ? null : storedAnchor;
 
     if (input.mode === "refine") {
+      let identity = this.resolveIdentityContext(snapshot, storedAnchor, null, locale);
+      if (!identity.anchorTitle || !identity.roleCharter) {
+        const tailCtx = await this.readTailContext(paseo, snapshot.id, 12);
+        identity = this.resolveIdentityContext(snapshot, storedAnchor, tailCtx.firstUserText, locale);
+      }
+      const finalTitle = formatRelayTitle(rawTopic, relayRound, locale, identity.anchorTitle);
       const pending: PendingHandoff = {
         title: finalTitle,
         targetProvider,
@@ -725,6 +791,8 @@ export class HandoffOrchestrator {
           locale,
           originRequest: prevAnchor?.originRequest ?? null,
           pinnedConstraints: prevAnchor?.pinnedConstraints ?? [],
+          anchorTitle: identity.anchorTitle || null,
+          roleCharter: identity.roleCharter || null,
           startMode: requestedStartMode,
         });
         await handle.send(refinePrompt, { activeTurnBehavior: "queue" });
@@ -746,6 +814,8 @@ export class HandoffOrchestrator {
         memoryHash: null,
         archivePath: null,
         sourceArchived: false,
+        anchorTitle: identity.anchorTitle || null,
+        hasRoleCharter: Boolean(identity.roleCharter),
         message: t(
           locale,
           "Refined handoff prompt sent. A new relay session will open automatically once this summary turn finishes.",
@@ -757,6 +827,8 @@ export class HandoffOrchestrator {
     const release = this.acquireMutex(input.sourceAgentId);
     try {
       const tailCtx = await this.readTailContext(paseo, snapshot.id, 60);
+      const identity = this.resolveIdentityContext(snapshot, storedAnchor, tailCtx.firstUserText, locale);
+      const finalTitle = formatRelayTitle(rawTopic, relayRound, locale, identity.anchorTitle);
       const summary = buildFastSummaryFromTimeline({
         entries: tailCtx.entries,
         sourceTitle: snapshot.title || snapshot.id,
@@ -791,7 +863,8 @@ export class HandoffOrchestrator {
     _snapshot: PaseoAgent,
   ): Promise<HandoffExecutionResult | null> {
     const settings = await this.getSettings();
-    if (settings.handoffAutoMode !== "auto") return null;
+    if (settings.handoffAutoMode === "ask") return null;
+    if (settings.handoffAutoMode === "critical" && status.level !== "critical") return null;
     if (this.guard.getLockedInfo(agentId)) return null;
 
     const tailCtx = await this.readTailContext(paseo, agentId, 16);
@@ -1109,7 +1182,9 @@ export class HandoffOrchestrator {
             ? "standby"
             : "continue";
 
-    const prevAnchor = input.resetChain ? null : this.guard.getChainAnchor(snapshot.id);
+    const storedAnchor = this.guard.getChainAnchor(snapshot.id);
+    const prevAnchor = input.resetChain ? null : storedAnchor;
+    const identity = this.resolveIdentityContext(snapshot, storedAnchor, input.firstUserText, locale);
     const originRequest =
       prevAnchor?.originRequest?.trim() ||
       extractOriginRequest({
@@ -1117,10 +1192,11 @@ export class HandoffOrchestrator {
         summaryMarkdown: sanitized,
         fallbackTitle: sourceTitle,
       });
+    const charterConstraints = extractCharterConstraints(identity.roleCharter, 6);
     const extractedConstraints = extractPinnedConstraintsFromSummary(sanitized, 16);
     const pinnedConstraints = mergePinnedConstraints(
       prevAnchor?.pinnedConstraints ?? [],
-      extractedConstraints,
+      [...charterConstraints, ...extractedConstraints],
       16,
     );
     const nextConsecutiveAutoRounds =
@@ -1132,6 +1208,8 @@ export class HandoffOrchestrator {
       originRequest,
       pinnedConstraints,
       consecutiveAutoRounds: nextConsecutiveAutoRounds,
+      ...(identity.anchorTitle ? { anchorTitle: identity.anchorTitle } : {}),
+      ...(identity.roleCharter ? { roleCharter: identity.roleCharter } : {}),
     };
 
     const gitSnapshot = readGitWorkspaceSnapshot(snapshot.cwd);
@@ -1259,6 +1337,8 @@ export class HandoffOrchestrator {
       archivePath,
       originRequest: chainAnchor.originRequest || null,
       pinnedConstraints: chainAnchor.pinnedConstraints,
+      anchorTitle: identity.anchorTitle || null,
+      roleCharter: identity.roleCharter || null,
       tailOptionsExcerpt: resolvedStartMode === "standby" ? decision.tailOptionsExcerpt : null,
       gitBranch: gitSnapshot.branch,
       worktreePath: gitSnapshot.worktreePath,
@@ -1340,6 +1420,35 @@ export class HandoffOrchestrator {
       // ignore metadata error
     }
 
+    const serverId = await resolveHostServerId(paseo);
+    const outgoingDeepLink = buildAgentDeepLink(serverId, newAgentId);
+    const incomingDeepLink = buildAgentDeepLink(serverId, snapshot.id);
+    const consoleBaseUrl = this.getWebConsoleBaseUrl?.() ?? null;
+    const outgoingWebUrl = buildMobileConsoleHandoffUrl(consoleBaseUrl, snapshot.id);
+    const incomingWebUrl = buildMobileConsoleHandoffUrl(consoleBaseUrl, newAgentId);
+    const modeLabel =
+      input.mode === "refine"
+        ? t(locale, "Refined Relay", "精炼接力")
+        : t(locale, "Fast Extract", "零额度快切");
+    const startModeLabel =
+      resolvedStartMode === "standby"
+        ? t(locale, "Standby Card", "待命卡片")
+        : t(locale, "Continue", "立即接续");
+    const metaLine = `${modeLabel} (${startModeLabel}) · ${t(locale, "store", "记忆域")} ${input.store}${
+      input.slot ? ` · ${t(locale, "slot", "槽位")} ${input.slot}` : ""
+    }${memoryHash ? ` · #${memoryHash.slice(0, 8)}` : ""}`;
+    const openNewLabel = t(locale, "Open New Session", "打开新对话");
+    const viewSourceLabel = t(locale, "View Source Session", "回看原对话");
+    const openConsoleLabel = t(locale, "Open Mobile Console", "打开记忆控制台");
+    const outgoingLinks = [
+      outgoingDeepLink ? `[${openNewLabel}](${outgoingDeepLink})` : "",
+      outgoingWebUrl ? `[${openConsoleLabel}](${outgoingWebUrl})` : "",
+    ].filter(Boolean);
+    const incomingLinks = [
+      incomingDeepLink ? `[${viewSourceLabel}](${incomingDeepLink})` : "",
+      incomingWebUrl ? `[${openConsoleLabel}](${incomingWebUrl})` : "",
+    ].filter(Boolean);
+
     const outgoingData: HandoffTimelineData = {
       direction: "outgoing",
       relayRound: input.relayRound,
@@ -1352,6 +1461,12 @@ export class HandoffOrchestrator {
       archivePath,
       at: handedOffAt,
       startMode: resolvedStartMode,
+      severity: "info",
+      title: formatOutgoingHandoffTitle(input.relayRound, input.title, locale),
+      summary: outgoingLinks.length > 0 ? `${metaLine}\n${outgoingLinks.join(" · ")}` : metaLine,
+      deepLink: outgoingDeepLink ?? undefined,
+      linkLabel: outgoingDeepLink ? openNewLabel : undefined,
+      webUrl: outgoingWebUrl,
     };
     const incomingData: HandoffTimelineData = {
       direction: "incoming",
@@ -1365,6 +1480,12 @@ export class HandoffOrchestrator {
       archivePath,
       at: handedOffAt,
       startMode: resolvedStartMode,
+      severity: "info",
+      title: t(locale, `Relayed from source · ${sourceTitle}`, `接力自来源会话 · ${sourceTitle}`),
+      summary: incomingLinks.length > 0 ? `${metaLine}\n${incomingLinks.join(" · ")}` : metaLine,
+      deepLink: incomingDeepLink ?? undefined,
+      linkLabel: incomingDeepLink ? viewSourceLabel : undefined,
+      webUrl: incomingWebUrl,
     };
 
     await Promise.allSettled([
@@ -1387,14 +1508,21 @@ export class HandoffOrchestrator {
     let sourceArchived = false;
     let archiveDeferred = false;
     if (input.archiveSource) {
-      const liveStatus = (snapshot as { status?: string }).status;
+      let liveStatus = (snapshot as { status?: string }).status;
+      if (liveStatus === "running" || liveStatus === "initializing") {
+        const refreshedLive = await paseo.agents.ref(snapshot.id).refresh().catch(() => null);
+        liveStatus =
+          (refreshedLive?.agent as { status?: string } | null | undefined)?.status ?? liveStatus;
+      }
       if (liveStatus === "running" || liveStatus === "initializing") {
         archiveDeferred = true;
         await this.guard.setPendingArchive(snapshot.id, true);
+        this.guard.scheduleDeferredArchive(paseo, snapshot.id);
       } else {
         try {
           await paseo.agents.ref(snapshot.id).archive();
           sourceArchived = true;
+          await this.guard.markArchivedByHandoff(snapshot.id, true);
         } catch {
           sourceArchived = false;
         }
@@ -1413,6 +1541,9 @@ export class HandoffOrchestrator {
       resolvedStartMode,
       archiveDeferred,
       modelFallbackUsed,
+      newAgentDeepLink: outgoingDeepLink,
+      anchorTitle: identity.anchorTitle || null,
+      hasRoleCharter: Boolean(identity.roleCharter),
       message: t(
         locale,
         `Created Round ${input.relayRound} handoff session "${input.title}" (${resolvedStartMode})${

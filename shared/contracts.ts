@@ -51,10 +51,12 @@ export const memoryStudioSettingsSchema = z.object({
     .min(1)
     .max(5)
     .default([80, 88, 93]),
-  handoffAutoMode: z.enum(["ask", "auto"]).default("ask"),
+  handoffAutoMode: z.enum(["ask", "critical", "auto"]).default("ask"),
   handoffMaxAutoRelayRounds: z.number().int().min(1).max(30).default(12),
   handoffMinRelayIntervalSteps: z.number().int().min(1).max(20).default(3),
   handoffAutoStandbyOnSoftStop: z.boolean().default(false),
+  handoffTimelineGuardAlerts: z.boolean().default(true),
+  handoffNotifyOnWarning: z.boolean().default(false),
   handoffArchiveSourceDefault: z.boolean().default(true),
   handoffNotifyOnCritical: z.boolean().default(true),
   handoffRetentionDays: z.number().int().min(1).max(365).default(30),
@@ -304,7 +306,7 @@ export type HandoffStartMode = z.infer<typeof HandoffStartModeSchema>;
 export const ResolvedStartModeSchema = z.enum(["standby", "continue"]);
 export type ResolvedStartMode = z.infer<typeof ResolvedStartModeSchema>;
 
-export const HandoffAutoModeSchema = z.enum(["ask", "auto"]);
+export const HandoffAutoModeSchema = z.enum(["ask", "critical", "auto"]);
 export type HandoffAutoMode = z.infer<typeof HandoffAutoModeSchema>;
 
 export const HandoffChainAnchorSchema = z.object({
@@ -312,6 +314,8 @@ export const HandoffChainAnchorSchema = z.object({
   originRequest: z.string(),
   pinnedConstraints: z.array(z.string()).default([]),
   consecutiveAutoRounds: z.number().int().min(0).default(0),
+  anchorTitle: z.string().optional(),
+  roleCharter: z.string().optional(),
 });
 export type HandoffChainAnchor = z.infer<typeof HandoffChainAnchorSchema>;
 
@@ -470,6 +474,9 @@ export const handoffExecuteRpc = defineRpc({
     resolvedStartMode: ResolvedStartModeSchema.optional(),
     archiveDeferred: z.boolean().optional(),
     modelFallbackUsed: z.boolean().optional(),
+    newAgentDeepLink: z.string().nullable().optional(),
+    anchorTitle: z.string().nullable().optional(),
+    hasRoleCharter: z.boolean().optional(),
   }),
 });
 
@@ -488,5 +495,33 @@ export const HandoffTimelineDataSchema = z.object({
   archivePath: z.string().nullable(),
   at: z.string(),
   startMode: ResolvedStartModeSchema.optional(),
+  // Optional Orbit Android fallback card fields (backward compatible)
+  title: z.string().optional(),
+  summary: z.string().optional(),
+  bullets: z.array(z.string()).optional(),
+  deepLink: z.string().optional(),
+  linkLabel: z.string().optional(),
+  webUrl: z.string().nullable().optional(),
+  severity: z.enum(["info", "warning", "error"]).optional(),
 });
 export type HandoffTimelineData = z.infer<typeof HandoffTimelineDataSchema>;
+
+export const GUARD_ALERT_TIMELINE_KIND = "guard-alert";
+export const GUARD_ALERT_TIMELINE_VERSION = 1;
+
+export const GuardAlertTimelineDataSchema = z.object({
+  severity: z.enum(["warning", "error"]),
+  level: z.enum(["warning", "critical"]),
+  criticalTier: z.number().nullable().optional(),
+  agentId: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  bullets: z.array(z.string()).optional(),
+  url: z.string().nullable().optional(),
+  linkLabel: z.string().optional(),
+  contextPct: z.number().nullable().optional(),
+  contextTokens: z.number().nullable().optional(),
+  turnCount: z.number().nullable().optional(),
+  at: z.string(),
+});
+export type GuardAlertTimelineData = z.infer<typeof GuardAlertTimelineDataSchema>;

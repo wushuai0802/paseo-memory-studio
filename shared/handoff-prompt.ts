@@ -96,9 +96,20 @@ export function buildInjectHandoffPrompt(input: {
 
 const RELAY_PREFIX_RE =
   /^\s*(?:[\[【(（]?\s*(?:接力|Relay)\s*(?:#|第|R)?\s*\d*\s*(?:轮|棒)?\s*[\]】)）]?\s*[：:·\-—|]?\s*)+/i;
+const ANCHOR_RELAY_TITLE_RE = /^(.+?)\s*[·•]\s*(?:接力|Relay)\s*(?:#|第|R)?\s*\d+/i;
+const TRAILING_RELAY_SEGMENT_RE = /\s*[·•]\s*(?:接力|Relay)\s*(?:#|第|R)?\s*\d+(?:\s*[：:·\-—|].*)?$/i;
 
 export const HANDOFF_SUMMARY_START = "<!-- HANDOFF_SUMMARY_START -->";
 export const HANDOFF_SUMMARY_END = "<!-- HANDOFF_SUMMARY_END -->";
+
+/**
+ * Extracts a pinned anchor identity title from "<anchorTitle> · Relay #N: ..." or "<anchorTitle> · 接力#N：...".
+ */
+export function extractAnchorTitleFromTitle(title: string | null | undefined): string {
+  const clean = (title ?? "").trim();
+  const m = ANCHOR_RELAY_TITLE_RE.exec(clean);
+  return m?.[1]?.trim() ?? "";
+}
 
 /**
  * Strips any existing relay prefix ("Relay #N: ..." / "接力#N：...") so titles do not stack.
@@ -111,15 +122,53 @@ export function stripRelayPrefix(title: string, locale: StudioLocale = "en"): st
 
 /**
  * Formats a handoff conversation title with leading relay round so sidebar truncation keeps the round visible.
+ * When anchorTitle is provided, preserves "<anchorTitle> · Relay #N: <stage>" without nesting.
  */
 export function formatRelayTitle(
   title: string,
   round: number,
   locale: StudioLocale = "en",
+  anchorTitle?: string | null,
 ): string {
   const safeRound = Number.isInteger(round) && round > 0 ? round : 1;
-  const cleanTitle = stripRelayPrefix(title, locale);
-  return locale === "zh-CN" ? `接力#${safeRound}：${cleanTitle}` : `Relay #${safeRound}: ${cleanTitle}`;
+  const cleanAnchor = (anchorTitle ?? "").trim();
+  if (!cleanAnchor) {
+    const cleanTitle = stripRelayPrefix(title, locale);
+    return locale === "zh-CN" ? `接力#${safeRound}：${cleanTitle}` : `Relay #${safeRound}: ${cleanTitle}`;
+  }
+  let stage = title.trim();
+  if (stage.startsWith(cleanAnchor)) {
+    stage = stage
+      .slice(cleanAnchor.length)
+      .replace(/^[\s·•:：\-—|]+/, "")
+      .trim();
+  }
+  stage = stage.replace(TRAILING_RELAY_SEGMENT_RE, "").trim();
+  stage = stage.replace(RELAY_PREFIX_RE, "").trim();
+  if (!stage || stage === cleanAnchor) {
+    return locale === "zh-CN"
+      ? `${cleanAnchor} · 接力#${safeRound}`
+      : `${cleanAnchor} · Relay #${safeRound}`;
+  }
+  return locale === "zh-CN"
+    ? `${cleanAnchor} · 接力#${safeRound}：${stage}`
+    : `${cleanAnchor} · Relay #${safeRound}: ${stage}`;
+}
+
+/**
+ * Formats outgoing handoff card title without duplicating relay round when title already contains Relay #N / 接力#N.
+ */
+export function formatOutgoingHandoffTitle(
+  relayRound: number,
+  title: string,
+  locale: StudioLocale = "en",
+): string {
+  const trimmed = title.trim();
+  const hasRoundTag = /(?:^|[·•|]\s*)(?:接力|Relay)\s*#\s*\d+/i.test(trimmed);
+  if (locale === "zh-CN") {
+    return hasRoundTag ? `已交接 · ${trimmed}` : `已交接至第 ${relayRound} 轮 · ${trimmed}`;
+  }
+  return hasRoundTag ? `Handed off · ${trimmed}` : `Handed off to Round ${relayRound} · ${trimmed}`;
 }
 
 /**
@@ -136,22 +185,35 @@ export function buildRefineHandoffInstruction(input: {
   locale?: StudioLocale;
   originRequest?: string | null;
   pinnedConstraints?: ReadonlyArray<string>;
+  anchorTitle?: string | null;
+  roleCharter?: string | null;
   startMode?: "auto" | "standby" | "continue";
 }): string {
   const locale = input.locale ?? "en";
   const agentTag = input.provider ? `agent:${input.provider}` : "agent:paseo";
   const constraints = (input.pinnedConstraints ?? []).filter(Boolean).slice(0, 12);
+  const cleanAnchorTitle = (input.anchorTitle ?? "").trim();
+  const cleanRoleCharter = (input.roleCharter ?? "").trim();
 
   if (locale === "zh-CN") {
     const focusLine = input.topic?.trim()
       ? `本次聚焦主题：${input.topic.trim()}`
       : "总结当前整体任务进度";
     const anchorBlock =
-      input.originRequest || constraints.length > 0
+      cleanAnchorTitle || cleanRoleCharter || input.originRequest || constraints.length > 0
         ? [
             "",
             "链级锚定上下文（请勿丢失）：",
-            ...(input.originRequest ? [`- 原始目标：${input.originRequest}`] : []),
+            ...(cleanAnchorTitle
+              ? [`- 固定身份标题（交接后自动保留，只需描述本阶段简短进展）：${cleanAnchorTitle}`]
+              : []),
+            ...(cleanRoleCharter
+              ? [`- 永久角色宪章（服务端已锁定完整原文跨轮透传，第 5 节仍须保留核心角色与红线）`]
+              : []),
+            ...(input.originRequest &&
+            (!cleanRoleCharter || !cleanRoleCharter.includes(input.originRequest.slice(0, 60)))
+              ? [`- 原始目标：${input.originRequest}`]
+              : []),
             ...constraints.map((c) => `- 红线/约束：${c}`),
           ]
         : [];
@@ -190,11 +252,20 @@ export function buildRefineHandoffInstruction(input: {
     ? `Focus topic: ${input.topic.trim()}`
     : "Summarize overall task progress";
   const anchorBlock =
-    input.originRequest || constraints.length > 0
+    cleanAnchorTitle || cleanRoleCharter || input.originRequest || constraints.length > 0
       ? [
           "",
           "Chain-anchored context (preserve faithfully):",
-          ...(input.originRequest ? [`- Origin goal: ${input.originRequest}`] : []),
+          ...(cleanAnchorTitle
+            ? [`- Fixed identity title (preserved automatically across relays): ${cleanAnchorTitle}`]
+            : []),
+          ...(cleanRoleCharter
+            ? [`- Persistent role charter (carried verbatim by the server; keep key rules in section 5)`]
+            : []),
+          ...(input.originRequest &&
+          (!cleanRoleCharter || !cleanRoleCharter.includes(input.originRequest.slice(0, 60)))
+            ? [`- Origin goal: ${input.originRequest}`]
+            : []),
           ...constraints.map((c) => `- Constraint: ${c}`),
         ]
       : [];
@@ -263,6 +334,8 @@ export function buildNewAgentBootstrapPrompt(input: {
   archivePath?: string | null;
   originRequest?: string | null;
   pinnedConstraints?: ReadonlyArray<string>;
+  anchorTitle?: string | null;
+  roleCharter?: string | null;
   tailOptionsExcerpt?: string | null;
   gitBranch?: string | null;
   worktreePath?: string | null;
@@ -271,6 +344,10 @@ export function buildNewAgentBootstrapPrompt(input: {
   const locale = input.locale ?? "en";
   const startMode = input.startMode ?? "continue";
   const constraints = (input.pinnedConstraints ?? []).filter(Boolean).slice(0, 16);
+  const cleanRoleCharter = (input.roleCharter ?? "").trim();
+  const showOriginRequest =
+    Boolean(input.originRequest) &&
+    (!cleanRoleCharter || !cleanRoleCharter.includes((input.originRequest ?? "").slice(0, 60)));
 
   if (locale === "zh-CN") {
     const modeLabel = input.mode === "refine" ? "精炼接力（Mode A）" : "零额度快切提取（Mode B）";
@@ -296,9 +373,12 @@ export function buildNewAgentBootstrapPrompt(input: {
     if (input.archivePath) {
       lines.push(`- **本地交接归档**: \`${input.archivePath}\``);
     }
-    if (input.originRequest || constraints.length > 0) {
+    if (cleanRoleCharter) {
+      lines.push("", "## 固定身份与代理宪章（跨轮永久生效）", "", cleanRoleCharter);
+    }
+    if (showOriginRequest || constraints.length > 0) {
       lines.push("", "### 链级锚定目标与红线");
-      if (input.originRequest) {
+      if (showOriginRequest && input.originRequest) {
         lines.push(`- **原始目标**: ${input.originRequest}`);
       }
       for (const c of constraints) {
@@ -361,9 +441,12 @@ export function buildNewAgentBootstrapPrompt(input: {
   if (input.archivePath) {
     lines.push(`- **Local Archive**: \`${input.archivePath}\``);
   }
-  if (input.originRequest || constraints.length > 0) {
+  if (cleanRoleCharter) {
+    lines.push("", "## Fixed Identity & Role Charter (Persistent Across Relays)", "", cleanRoleCharter);
+  }
+  if (showOriginRequest || constraints.length > 0) {
     lines.push("", "### Chain-Anchored Goal & Constraints");
-    if (input.originRequest) {
+    if (showOriginRequest && input.originRequest) {
       lines.push(`- **Origin Goal**: ${input.originRequest}`);
     }
     for (const c of constraints) {
@@ -432,7 +515,7 @@ export function buildLockedSystemPrompt(input: {
       `当前会话 (${input.sourceAgentId}) 已于 ${input.handedOffAt} 交接并处于锁定保护状态${chainNote}。`,
       "执行红线：",
       "1. 严禁继续在当前会话修改文件、执行命令、提交代码或推进原任务，防止与新会话产生状态分叉。",
-      `2. 若收到交接前排队或补充的用户指令，请原样引导用户前往最新会话「${targetTitle}」(${targetId}) 继续（不要在原窗擅自执行改动，除非用户已在 Paseo 面板点击「解除锁定」）。`,
+      `2. 若收到交接前排队或补充的用户指令，请简洁复述其核心意图并引导用户前往最新终点会话「${targetTitle}」(${targetId}) 继续；严禁在当前旧窗擅自执行改动（除非用户已在 Paseo 面板点击「解除锁定」）。`,
       "</session-handoff-locked>",
     ].join("\n");
   }
@@ -445,7 +528,7 @@ export function buildLockedSystemPrompt(input: {
     `This session (${input.sourceAgentId}) was handed off at ${input.handedOffAt} and is now read-only locked${chainNote}.`,
     "Guardrails:",
     "1. Do NOT modify files, run commands, commit changes, or advance work in this locked session.",
-    `2. Direct the user (and preserve any queued follow-up verbatim) to the latest relay session "${targetTitle}" (${targetId}) unless they explicitly unlock this session in Memory Studio.`,
+    `2. Concisely summarize any queued or follow-up user instruction and direct the user to the latest relay session "${targetTitle}" (${targetId}); do NOT execute changes in this locked session unless they explicitly unlock it in Memory Studio.`,
     "</session-handoff-locked>",
   ].join("\n");
 }

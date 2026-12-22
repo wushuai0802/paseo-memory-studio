@@ -5,6 +5,7 @@ import {
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import type { HandoffTimelineData } from "../shared/contracts.js";
+import { formatOutgoingHandoffTitle } from "../shared/handoff-prompt.js";
 import { t } from "../shared/i18n.js";
 import { useStudioLocale } from "./useStudioLocale.js";
 
@@ -44,11 +45,7 @@ export function HandoffTimelineCard({
           />
           <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600", flex: 1 }}>
             {isOutgoing
-              ? t(
-                  locale,
-                  `Handed off to Round ${data.relayRound} · ${data.peerTitle}`,
-                  `已交接至第 ${data.relayRound} 轮 · ${data.peerTitle}`,
-                )
+              ? formatOutgoingHandoffTitle(data.relayRound, data.peerTitle, locale)
               : t(
                   locale,
                   `Relayed from source · ${data.peerTitle}`,

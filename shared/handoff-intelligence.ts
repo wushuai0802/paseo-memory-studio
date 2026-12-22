@@ -386,3 +386,112 @@ export function resolveCrossedCriticalTier(
   }
   return highest;
 }
+
+export const MAX_ROLE_CHARTER_CHARS = 2400;
+
+/**
+ * Truncates multiline Markdown while preserving line breaks, paragraph structure,
+ * and balanced inline code, bold wrappers, and fenced code blocks.
+ */
+export function truncateMultilineMarkdown(
+  raw: string,
+  maxChars = MAX_ROLE_CHARTER_CHARS,
+): string {
+  const text = String(raw || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const limit = Math.max(80, Number(maxChars) || MAX_ROLE_CHARTER_CHARS);
+  if (!text || text.length <= limit) return text;
+
+  const hard = text.slice(0, limit);
+  const floor = Math.floor(limit * 0.55);
+  let cut = -1;
+  for (const sep of ["\n", "。", "！", "？", "；", ";"]) {
+    const idx = hard.lastIndexOf(sep);
+    if (idx >= floor) {
+      cut = sep === "\n" ? idx : idx + 1;
+      break;
+    }
+  }
+  let out = (cut >= floor ? hard.slice(0, cut) : hard).trimEnd();
+  const fenceMatches = out.match(/^```/gm);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    out = `${out}\n\`\`\``;
+  }
+  if ((out.match(/`/g) || []).length % 2 === 1) {
+    const lastTick = out.lastIndexOf("`");
+    if (lastTick > Math.floor(out.length * 0.5)) {
+      out = out.slice(0, lastTick).trimEnd();
+    }
+  }
+  if ((out.match(/\*\*/g) || []).length % 2 === 1) {
+    const lastBold = out.lastIndexOf("**");
+    if (lastBold > Math.floor(out.length * 0.5)) {
+      out = out.slice(0, lastBold).trimEnd();
+    }
+  }
+  return `${out}\n…`;
+}
+
+/**
+ * Extracts a multiline, redacted user request without prompt wrappers.
+ */
+export function extractMultilineUserRequest(
+  raw: string | null | undefined,
+  maxChars = MAX_ROLE_CHARTER_CHARS,
+): string {
+  if (!raw || !raw.trim()) return "";
+  const stripped = stripMessageWrappers(raw);
+  if (!stripped) return "";
+  const redacted = redactSecrets(stripped).text;
+  return truncateMultilineMarkdown(redacted, maxChars);
+}
+
+const ROLE_IDENTITY_SIGNAL_RE =
+  /(?:你是|你现在担任|你的角色|严格锁定角色|专属.*(?:对话|维护|会话)|长期专属|角色设定|代理职责|身份设定|系统设定|You are\b|Your role is\b|Act as\b|long-term maintainer\b)/i;
+const ROLE_CONSTRAINT_SIGNAL_RE =
+  /(?:硬约束|红线|职责|规则|严禁|禁止|必须|只能|不得|channel=|constraints?|rules?|must\b|never\b|strictly\b)/i;
+
+/**
+ * Detects whether a root user message reads like a persistent role charter or maintenance mandate.
+ */
+export function looksLikeRoleCharter(text: string | null | undefined): boolean {
+  const s = (text ?? "").trim();
+  if (s.length < 40) return false;
+  return ROLE_IDENTITY_SIGNAL_RE.test(s) && ROLE_CONSTRAINT_SIGNAL_RE.test(s);
+}
+
+const ONE_SHOT_INIT_RE =
+  /只用一行.*回复确认.*不要调用任何工具|reply\s+(?:strictly\s+)?with\s+(?:a\s+)?one[- ]line.*do not call any tool/i;
+const CHARTER_CONSTRAINT_LINE_RE =
+  /(?:硬约束|严禁|禁止|必须|只能|不得|红线|切勿|channel=|never\b|must\b|strictly\b|do not\b)/i;
+
+/**
+ * Extracts durable hard-constraint bullets from a multiline role charter,
+ * skipping one-shot initialization confirmation directives.
+ */
+export function extractCharterConstraints(
+  roleCharter: string | null | undefined,
+  maxItems = 6,
+): string[] {
+  const raw = (roleCharter ?? "").trim();
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || !/^(?:\d+[.)、]|[-*•])\s+/.test(t)) continue;
+    const body = t.replace(/^(?:\d+[.)、]|[-*•])\s+/, "").trim();
+    if (body.length < 10 || ONE_SHOT_INIT_RE.test(body)) continue;
+    if (!CHARTER_CONSTRAINT_LINE_RE.test(body)) continue;
+    const cleaned = cleanConstraintText(body, 200);
+    if (!cleaned) continue;
+    const key = normalizeConstraintKey(cleaned);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}

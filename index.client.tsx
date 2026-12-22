@@ -8,6 +8,9 @@ import { MemoryPanel } from "./client/MemoryPanel.js";
 import { MemoryPill } from "./client/MemoryPill.js";
 import { SettingsScreen } from "./client/SettingsScreen.js";
 import {
+  GUARD_ALERT_TIMELINE_KIND,
+  GUARD_ALERT_TIMELINE_VERSION,
+  GuardAlertTimelineDataSchema,
   HANDOFF_TIMELINE_KIND,
   HANDOFF_TIMELINE_VERSION,
   HandoffTimelineDataSchema,
@@ -15,6 +18,10 @@ import {
   handoffExecuteRpc,
   memoryContextRpc,
 } from "./shared/contracts.js";
+
+function HiddenGuardAlertTimelineCard() {
+  return null;
+}
 import {
   buildInjectHandoffPrompt,
   buildSaveHandoffPrompt,
@@ -63,6 +70,15 @@ export default function contribute(client: PluginClientContext) {
         version: HANDOFF_TIMELINE_VERSION,
         schema: HandoffTimelineDataSchema,
         Component: HandoffTimelineCard,
+      })
+    : () => {};
+
+  const stopGuardAlertTimelineRenderer = client.addTimelineRenderer
+    ? client.addTimelineRenderer({
+        kind: GUARD_ALERT_TIMELINE_KIND,
+        version: GUARD_ALERT_TIMELINE_VERSION,
+        schema: GuardAlertTimelineDataSchema,
+        Component: HiddenGuardAlertTimelineCard,
       })
     : () => {};
 
@@ -201,6 +217,7 @@ export default function contribute(client: PluginClientContext) {
     stopHandoffCmd();
     stopOpenPanelCmd();
     stopSettings();
+    stopGuardAlertTimelineRenderer();
     stopTimelineRenderer();
     stopFooter();
     stopPill();

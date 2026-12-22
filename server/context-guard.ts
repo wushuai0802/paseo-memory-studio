@@ -2,20 +2,25 @@ import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { PluginHookContext, PluginHookEvents, PluginNotifications } from "@getpaseo/plugin/server";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-  AgentGuardStatus,
-  HandoffChainAnchor,
-  HandoffLinkInfo,
-  HandoffTargetRef,
-  MemoryStudioSettingsValues,
-  PendingHandoff,
-  UsageMetricsSnapshot,
+import {
+  GUARD_ALERT_TIMELINE_KIND,
+  GUARD_ALERT_TIMELINE_VERSION,
+  type AgentGuardStatus,
+  type GuardAlertTimelineData,
+  type HandoffChainAnchor,
+  type HandoffLinkInfo,
+  type HandoffTargetRef,
+  type MemoryStudioSettingsValues,
+  type PendingHandoff,
+  type UsageMetricsSnapshot,
 } from "../shared/contracts.js";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
   normalizeCriticalTiers,
   resolveCrossedCriticalTier,
 } from "../shared/handoff-intelligence.js";
 import { t, type StudioLocale } from "../shared/i18n.js";
+import { buildMobileConsoleHandoffUrl } from "./host-identity.js";
 import { probeAgentUsage, resolvePluginDataDir } from "./usage-probe.js";
 
 export interface HandoffLineageLink {
@@ -32,8 +37,14 @@ export interface StoredAgentGuardRecord {
   baselineContextTokens: number | null;
   baselineCompactions: number | null;
   baselineCriticalTier?: number | null;
+  notifiedWarning?: boolean;
   notifiedCritical: boolean;
   lastNotifiedCriticalTier?: number | null;
+  lastTimelineAlertKey?: string | null;
+  lastTimelineAlertTurn?: number | null;
+  lastTitle?: string | null;
+  lastProvider?: string | null;
+  lastCwd?: string | null;
   lastMetrics: UsageMetricsSnapshot | null;
   seenCompactionSeqs: number[];
   lastUserSeq: number;
@@ -42,6 +53,7 @@ export interface StoredAgentGuardRecord {
   handoffFrom: HandoffLineageLink | null;
   chainAnchor?: HandoffChainAnchor | null;
   pendingArchive?: boolean;
+  archivedByHandoff?: boolean;
   updatedAt: string;
 }
 
@@ -67,8 +79,14 @@ function emptyRecord(agentId: string): StoredAgentGuardRecord {
     baselineContextTokens: null,
     baselineCompactions: null,
     baselineCriticalTier: null,
+    notifiedWarning: false,
     notifiedCritical: false,
     lastNotifiedCriticalTier: null,
+    lastTimelineAlertKey: null,
+    lastTimelineAlertTurn: null,
+    lastTitle: null,
+    lastProvider: null,
+    lastCwd: null,
     lastMetrics: null,
     seenCompactionSeqs: [],
     lastUserSeq: 0,
@@ -77,6 +95,7 @@ function emptyRecord(agentId: string): StoredAgentGuardRecord {
     handoffFrom: null,
     chainAnchor: null,
     pendingArchive: false,
+    archivedByHandoff: false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -273,6 +292,11 @@ export class ContextGuardService {
   private readonly statePath: string;
   private readonly getSettings: () => Promise<MemoryStudioSettingsValues>;
   private readonly notifications?: PluginNotifications;
+  private readonly getWebConsoleBaseUrl?: () => string | null;
+  private readonly deferredArchivePollMs: number;
+  private readonly deferredArchiveRequiredIdlePolls: number;
+  private readonly deferredArchiveMaxPolls: number;
+  private readonly deferredArchiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly listeners = new Map<string, Set<(status: AgentGuardStatus) => void>>();
   private state: GuardStateFile;
 
@@ -280,12 +304,183 @@ export class ContextGuardService {
     dataDir?: string;
     getSettings: () => Promise<MemoryStudioSettingsValues>;
     notifications?: PluginNotifications;
+    getWebConsoleBaseUrl?: () => string | null;
+    deferredArchivePollMs?: number;
+    deferredArchiveRequiredIdlePolls?: number;
+    deferredArchiveMaxPolls?: number;
   }) {
     const dir = options.dataDir ?? resolvePluginDataDir();
     this.statePath = join(dir, "guard-state.json");
     this.getSettings = options.getSettings;
     this.notifications = options.notifications;
+    this.getWebConsoleBaseUrl = options.getWebConsoleBaseUrl;
+    this.deferredArchivePollMs = Math.max(10, options.deferredArchivePollMs ?? 2000);
+    this.deferredArchiveRequiredIdlePolls = Math.max(
+      1,
+      options.deferredArchiveRequiredIdlePolls ?? 2,
+    );
+    this.deferredArchiveMaxPolls = Math.max(2, options.deferredArchiveMaxPolls ?? 20);
     this.state = this.loadState();
+  }
+
+  public cancelDeferredArchive(agentId: string): void {
+    const timer = this.deferredArchiveTimers.get(agentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.deferredArchiveTimers.delete(agentId);
+    }
+  }
+
+  public dispose(): void {
+    for (const timer of this.deferredArchiveTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.deferredArchiveTimers.clear();
+  }
+
+  /**
+   * Background short-polling deferred archiver: waits until a handed-off source agent
+   * settles into a non-running state across consecutive polls, then archives it once.
+   */
+  public scheduleDeferredArchive(paseo: PaseoApi, agentId: string): void {
+    this.cancelDeferredArchive(agentId);
+    let idlePolls = 0;
+    let totalPolls = 0;
+
+    const scheduleNext = () => {
+      const timer = setTimeout(() => {
+        void poll();
+      }, this.deferredArchivePollMs);
+      timer.unref?.();
+      this.deferredArchiveTimers.set(agentId, timer);
+    };
+
+    const poll = async () => {
+      this.deferredArchiveTimers.delete(agentId);
+      const initialRec = this.state.records[agentId];
+      if (!initialRec?.handedOff || !initialRec.pendingArchive) return;
+
+      totalPolls += 1;
+      const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
+      const liveAgent = refreshed?.agent ?? null;
+
+      const rec = this.state.records[agentId];
+      if (!rec?.handedOff || !rec.pendingArchive) return;
+
+      const settings = await this.getSettings();
+      if (liveAgent && (liveAgent as { archivedAt?: string | null }).archivedAt) {
+        rec.pendingArchive = false;
+        rec.archivedByHandoff = true;
+        rec.updatedAt = new Date().toISOString();
+        this.state.records[agentId] = rec;
+        this.saveState(settings.handoffRetentionDays);
+        this.emit(
+          evaluateGuardStatus({
+            agentId,
+            metrics: rec.lastMetrics,
+            record: rec,
+            settings,
+            latestTarget: this.resolveLatestHandoffTarget(agentId),
+          }),
+        );
+        return;
+      }
+
+      const liveStatus = (liveAgent as { status?: string } | null | undefined)?.status;
+      if (liveStatus && liveStatus !== "running" && liveStatus !== "initializing") {
+        idlePolls += 1;
+      } else {
+        idlePolls = 0;
+      }
+
+      if (idlePolls >= this.deferredArchiveRequiredIdlePolls) {
+        const preArchiveRec = this.state.records[agentId];
+        if (!preArchiveRec?.handedOff || !preArchiveRec.pendingArchive) return;
+        try {
+          await paseo.agents.ref(agentId).archive();
+          const postRec = this.state.records[agentId];
+          if (postRec?.handedOff) {
+            postRec.pendingArchive = false;
+            postRec.archivedByHandoff = true;
+            postRec.updatedAt = new Date().toISOString();
+            this.state.records[agentId] = postRec;
+            this.saveState(settings.handoffRetentionDays);
+            this.emit(
+              evaluateGuardStatus({
+                agentId,
+                metrics: postRec.lastMetrics,
+                record: postRec,
+                settings,
+                latestTarget: this.resolveLatestHandoffTarget(agentId),
+              }),
+            );
+          }
+          return;
+        } catch {
+          idlePolls = 0;
+        }
+      }
+
+      if (totalPolls < this.deferredArchiveMaxPolls) {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+  }
+
+  public async getCachedStatus(agentId: string): Promise<AgentGuardStatus> {
+    const settings = await this.getSettings();
+    const rec = this.state.records[agentId] ?? null;
+    return evaluateGuardStatus({
+      agentId,
+      metrics: rec?.lastMetrics ?? null,
+      record: rec,
+      settings,
+      latestTarget: this.resolveLatestHandoffTarget(agentId),
+    });
+  }
+
+  public async listTrackedAgentSummaries(limit = 50): Promise<
+    Array<{
+      agentId: string;
+      title: string;
+      provider: string | null;
+      cwd: string | null;
+      updatedAt: string;
+      status: AgentGuardStatus;
+    }>
+  > {
+    const settings = await this.getSettings();
+    const records = Object.values(this.state.records)
+      .filter((r): r is StoredAgentGuardRecord => Boolean(r && typeof r === "object" && r.agentId))
+      .sort((a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""))
+      .slice(0, Math.max(1, limit));
+
+    return records.map((rec) => ({
+      agentId: rec.agentId,
+      title: rec.lastTitle?.trim() || rec.handedOff?.toTitle || rec.handoffFrom?.fromTitle || rec.agentId,
+      provider: rec.lastProvider ?? rec.lastMetrics?.provider ?? null,
+      cwd: rec.lastCwd ?? null,
+      updatedAt: rec.updatedAt || new Date().toISOString(),
+      status: evaluateGuardStatus({
+        agentId: rec.agentId,
+        metrics: rec.lastMetrics ?? null,
+        record: rec,
+        settings,
+        latestTarget: this.resolveLatestHandoffTarget(rec.agentId),
+      }),
+    }));
+  }
+
+  public async markArchivedByHandoff(agentId: string, archived: boolean): Promise<void> {
+    const settings = await this.getSettings();
+    const rec = this.state.records[agentId];
+    if (!rec) return;
+    rec.archivedByHandoff = archived;
+    rec.updatedAt = new Date().toISOString();
+    this.state.records[agentId] = rec;
+    this.saveState(settings.handoffRetentionDays);
   }
 
   private loadState(): GuardStateFile {
@@ -440,6 +635,9 @@ export class ContextGuardService {
         });
         const nextRec: StoredAgentGuardRecord = {
           ...(rec ?? emptyRecord(agentId)),
+          lastTitle: probed.snapshot.title ?? rec?.lastTitle ?? null,
+          lastProvider: probed.snapshot.provider ?? rec?.lastProvider ?? null,
+          lastCwd: probed.snapshot.cwd ?? rec?.lastCwd ?? null,
           lastMetrics: probed.metrics,
           seenCompactionSeqs: probed.seenCompactionSeqs,
           lastUserSeq: probed.lastUserSeq,
@@ -535,6 +733,7 @@ export class ContextGuardService {
     const srcRec = { ...(this.state.records[input.sourceAgentId] ?? emptyRecord(input.sourceAgentId)) };
     srcRec.pendingHandoff = null;
     srcRec.handedOff = input.link;
+    srcRec.lastTitle = input.sourceTitle || srcRec.lastTitle || null;
     if (input.chainAnchor !== undefined) {
       srcRec.chainAnchor = input.chainAnchor;
     }
@@ -542,6 +741,7 @@ export class ContextGuardService {
     this.state.records[input.sourceAgentId] = srcRec;
 
     const dstRec = { ...(this.state.records[input.newAgentId] ?? emptyRecord(input.newAgentId)) };
+    dstRec.lastTitle = input.link.toTitle || dstRec.lastTitle || null;
     dstRec.handoffFrom = {
       fromAgentId: input.sourceAgentId,
       fromTitle: input.sourceTitle,
@@ -566,7 +766,7 @@ export class ContextGuardService {
   }
 
   public async applyAction(
-    paseo: PaseoApi,
+    paseo: PaseoApi | null,
     agentId: string,
     action: "snooze" | "mute" | "unmute" | "unlock" | "cancel_pending",
     snoozeTurns?: number,
@@ -599,15 +799,22 @@ export class ContextGuardService {
       rec.baselineContextTokens = null;
       rec.baselineCompactions = null;
       rec.baselineCriticalTier = null;
+      rec.lastTimelineAlertKey = null;
+      rec.lastTimelineAlertTurn = null;
+      rec.notifiedWarning = false;
     } else if (action === "cancel_pending") {
       rec.pendingHandoff = null;
     } else if (action === "unlock") {
+      this.cancelDeferredArchive(agentId);
       rec.handedOff = null;
       rec.pendingArchive = false;
-      try {
-        await paseo.agents.ref(agentId).setMetadata({ "memoryStudio.handedOff": null });
-      } catch {
-        // ignore if metadata clear fails on closed agent
+      rec.archivedByHandoff = false;
+      if (paseo) {
+        try {
+          await paseo.agents.ref(agentId).setMetadata({ "memoryStudio.handedOff": null });
+        } catch {
+          // ignore if metadata clear fails on closed agent
+        }
       }
     }
 
@@ -663,14 +870,22 @@ export class ContextGuardService {
       return;
     }
 
-    // Complete deferred source archiving safely after the running turn settles.
-    if (rec?.pendingArchive && rec.handedOff) {
+    // Complete deferred archiving or re-archive a handed-off locked session woken by a stray message.
+    if (rec?.handedOff && (rec.pendingArchive || rec.archivedByHandoff)) {
+      this.cancelDeferredArchive(agent.id);
+      let archivedOk = false;
       try {
         await context.paseo.agents.ref(agent.id).archive();
+        archivedOk = true;
       } catch {
         // non-fatal if user already archived or closed the agent
       }
-      await this.setPendingArchive(agent.id, false);
+      if (rec.pendingArchive) {
+        if (archivedOk) {
+          await this.markArchivedByHandoff(agent.id, true);
+        }
+        await this.setPendingArchive(agent.id, false);
+      }
       return;
     }
 
@@ -697,6 +912,9 @@ export class ContextGuardService {
 
     const nextRec: StoredAgentGuardRecord = {
       ...(rec ?? emptyRecord(agent.id)),
+      lastTitle: probed.snapshot.title ?? rec?.lastTitle ?? null,
+      lastProvider: probed.snapshot.provider ?? rec?.lastProvider ?? null,
+      lastCwd: probed.snapshot.cwd ?? rec?.lastCwd ?? null,
       lastMetrics: probed.metrics,
       seenCompactionSeqs: probed.seenCompactionSeqs,
       lastUserSeq: probed.lastUserSeq,
@@ -714,14 +932,20 @@ export class ContextGuardService {
     const prevNotifiedTier = nextRec.lastNotifiedCriticalTier ?? null;
     const enteredHigherTier =
       crossedTier !== null && (prevNotifiedTier === null || crossedTier > prevNotifiedTier);
-    const shouldNotify =
+    const shouldNotifyCritical =
       settings.handoffNotifyOnCritical &&
       status.shouldPrompt &&
       status.level === "critical" &&
       (enteredHigherTier || (!nextRec.notifiedCritical && crossedTier === null)) &&
       Boolean(this.notifications);
+    const shouldNotifyWarning =
+      settings.handoffNotifyOnWarning &&
+      status.shouldPrompt &&
+      status.level === "warning" &&
+      !nextRec.notifiedWarning &&
+      Boolean(this.notifications);
 
-    if (shouldNotify) {
+    if (shouldNotifyCritical) {
       nextRec.notifiedCritical = true;
       if (crossedTier !== null) {
         nextRec.lastNotifiedCriticalTier = crossedTier;
@@ -730,11 +954,18 @@ export class ContextGuardService {
       nextRec.notifiedCritical = false;
       nextRec.lastNotifiedCriticalTier = null;
     }
+    if (shouldNotifyWarning) {
+      nextRec.notifiedWarning = true;
+    } else if (status.level === "ok") {
+      nextRec.notifiedWarning = false;
+      nextRec.lastTimelineAlertKey = null;
+      nextRec.lastTimelineAlertTurn = null;
+    }
     this.state.records[agent.id] = nextRec;
     this.saveState(settings.handoffRetentionDays);
     this.emit(status);
 
-    if (shouldNotify && this.notifications) {
+    if (shouldNotifyCritical && this.notifications) {
       try {
         const tierSuffix = crossedTier !== null ? ` (${crossedTier}% tier)` : "";
         await this.notifications.send({
@@ -754,10 +985,32 @@ export class ContextGuardService {
       } catch {
         // notification failure is non-fatal
       }
+    } else if (shouldNotifyWarning && this.notifications) {
+      try {
+        await this.notifications.send({
+          title: t(
+            locale,
+            `Context guard reminder · ${probed.snapshot.title || "Current session"}`,
+            `上下文护栏提醒 · ${probed.snapshot.title || "当前会话"}`,
+          ),
+          body: t(
+            locale,
+            `${status.reasons.slice(0, 2).join("; ")}. Consider preparing a relay handoff.`,
+            `${status.reasons.slice(0, 2).join("；")}。可在适当时机整理交接。`,
+          ),
+          key: "context-warning",
+          open: { type: "agent", agentId: agent.id },
+        });
+      } catch {
+        // notification failure is non-fatal
+      }
     }
 
+    const autoEligible =
+      settings.handoffAutoMode === "auto" ||
+      (settings.handoffAutoMode === "critical" && status.level === "critical");
     if (
-      settings.handoffAutoMode === "auto" &&
+      autoEligible &&
       onAutoHandoffCandidate &&
       status.shouldPrompt &&
       !nextRec.handedOff &&
@@ -766,32 +1019,131 @@ export class ContextGuardService {
       const isRelayedSession = Boolean(
         nextRec.handoffFrom || (nextRec.chainAnchor?.consecutiveAutoRounds ?? 0) > 0,
       );
-      if (isRelayedSession && probed.metrics.turnCount < settings.handoffMinRelayIntervalSteps) {
-        return;
-      }
+      const intervalBlocked =
+        isRelayedSession && probed.metrics.turnCount < settings.handoffMinRelayIntervalSteps;
       const autoRounds = nextRec.chainAnchor?.consecutiveAutoRounds ?? 0;
-      if (autoRounds >= settings.handoffMaxAutoRelayRounds) {
-        const cappedStatus: AgentGuardStatus = {
-          ...status,
-          reasons: [
-            ...status.reasons,
-            t(
-              locale,
-              `Auto-relay cap reached (${autoRounds}/${settings.handoffMaxAutoRelayRounds}); manual confirmation required`,
-              `已达连续自动接力上限（${autoRounds}/${settings.handoffMaxAutoRelayRounds}），请人工确认`,
-            ),
-          ],
-        };
-        this.emit(cappedStatus);
-        return;
+      if (!intervalBlocked) {
+        if (autoRounds >= settings.handoffMaxAutoRelayRounds) {
+          const cappedStatus: AgentGuardStatus = {
+            ...status,
+            reasons: [
+              ...status.reasons,
+              t(
+                locale,
+                `Auto-relay cap reached (${autoRounds}/${settings.handoffMaxAutoRelayRounds}); manual confirmation required`,
+                `已达连续自动接力上限（${autoRounds}/${settings.handoffMaxAutoRelayRounds}），请人工确认`,
+              ),
+            ],
+          };
+          this.emit(cappedStatus);
+        } else {
+          await onAutoHandoffCandidate(agent.id, status, probed.snapshot);
+        }
       }
-      await onAutoHandoffCandidate(agent.id, status, probed.snapshot);
+    }
+
+    // Orbit Android native fallback card (desktop hides it via addTimelineRenderer returning null).
+    const postAutoRec = this.state.records[agent.id] ?? nextRec;
+    if (
+      settings.handoffTimelineGuardAlerts &&
+      status.shouldPrompt &&
+      (status.level === "warning" || status.level === "critical") &&
+      !postAutoRec.muted &&
+      !postAutoRec.handedOff &&
+      !postAutoRec.pendingHandoff
+    ) {
+      const alertKey =
+        status.level === "critical" ? `critical:${status.criticalTier ?? "base"}` : "warning";
+      const cooldownTurns = Math.max(1, settings.guardCooldownTurns);
+      const sameAlertInCooldown =
+        postAutoRec.lastTimelineAlertKey === alertKey &&
+        typeof postAutoRec.lastTimelineAlertTurn === "number" &&
+        probed.metrics.turnCount - postAutoRec.lastTimelineAlertTurn < cooldownTurns;
+
+      if (!sameAlertInCooldown) {
+        const consoleUrl = buildMobileConsoleHandoffUrl(
+          this.getWebConsoleBaseUrl?.() ?? null,
+          agent.id,
+        );
+        const pctLabel =
+          probed.metrics.contextWindowMaxTokens > 0
+            ? `${probed.metrics.contextPct.toFixed(1)}%`
+            : t(locale, "n/a", "未知占比");
+        const winLabel =
+          probed.metrics.contextWindowMaxTokens > 0
+            ? formatCompactTokens(probed.metrics.contextWindowMaxTokens)
+            : "?";
+        const metricsLine = t(
+          locale,
+          `Context ${pctLabel} (${formatCompactTokens(probed.metrics.contextTokens)}/${winLabel}) · Total ${formatCompactTokens(probed.metrics.cumulativeTokens)} · Compactions ${probed.metrics.compactionCount} · Turn ${probed.metrics.turnCount}`,
+          `水位 ${pctLabel}（${formatCompactTokens(probed.metrics.contextTokens)}/${winLabel}） · 累计 ${formatCompactTokens(probed.metrics.cumulativeTokens)} · 压缩 ${probed.metrics.compactionCount} 次 · 第 ${probed.metrics.turnCount} 轮`,
+        );
+
+        const alertData: GuardAlertTimelineData = {
+          severity: status.level === "critical" ? "error" : "warning",
+          level: status.level,
+          criticalTier: status.criticalTier ?? null,
+          agentId: agent.id,
+          title:
+            status.level === "critical"
+              ? t(
+                  locale,
+                  `Critical context threshold${status.criticalTier ? ` (${status.criticalTier}% tier)` : ""}: hand off now`,
+                  `上下文已达危险线${status.criticalTier ? `（${status.criticalTier}% 档）` : ""}：建议立即交接开新窗`,
+                )
+              : t(
+                  locale,
+                  "Context guard reminder: consider handing off soon",
+                  "上下文护栏提醒：建议适时交接开新窗",
+                ),
+          summary: metricsLine,
+          bullets: status.reasons,
+          url: consoleUrl,
+          linkLabel: consoleUrl
+            ? t(
+                locale,
+                "Manage handoff / snooze / mute in Mobile Console",
+                "在手机控制台整理交接 / 暂缓 / 免打扰",
+              )
+            : undefined,
+          contextPct: probed.metrics.contextPct,
+          contextTokens: probed.metrics.contextTokens,
+          turnCount: probed.metrics.turnCount,
+          at: new Date().toISOString(),
+        };
+
+        try {
+          await context.paseo.agents.ref(agent.id).timeline.append({
+            id: `guard-alert-${agent.id}-${alertKey.replace(/[^a-zA-Z0-9_-]/g, "_")}-t${probed.metrics.turnCount}`,
+            type: "plugin",
+            kind: GUARD_ALERT_TIMELINE_KIND,
+            version: GUARD_ALERT_TIMELINE_VERSION,
+            data: alertData as unknown as JsonValue,
+          });
+          postAutoRec.lastTimelineAlertKey = alertKey;
+          postAutoRec.lastTimelineAlertTurn = probed.metrics.turnCount;
+          postAutoRec.updatedAt = new Date().toISOString();
+          this.state.records[agent.id] = postAutoRec;
+          this.saveState(settings.handoffRetentionDays);
+        } catch {
+          // timeline append failure is non-fatal
+        }
+      }
     }
   }
 
   public async onArchiveAfter(agentId: string): Promise<void> {
+    this.cancelDeferredArchive(agentId);
     const rec = this.state.records[agentId];
     if (!rec) return;
+    if (rec.handedOff && rec.pendingArchive) {
+      rec.pendingArchive = false;
+      rec.archivedByHandoff = true;
+      rec.updatedAt = new Date().toISOString();
+      this.state.records[agentId] = rec;
+      const settings = await this.getSettings();
+      this.saveState(settings.handoffRetentionDays);
+    }
     if (rec.pendingHandoff) {
       await this.setPendingHandoff(agentId, null);
     }

@@ -5,7 +5,14 @@ import type {
   BotsResponse,
   ConsolidationCandidatesResponse,
   GlossaryTopic,
+  GuardActionType,
+  GuardAgentsResponse,
+  GuardStatusApiResponse,
   GuideAnswerResult,
+  HandoffExecuteResponse,
+  HandoffMode,
+  HandoffOptionsResponse,
+  HandoffStartMode,
   MemoryItem,
   MemoryProjectRegistry,
   ProjectPreviewResponse,
@@ -369,5 +376,51 @@ export const api = {
     if (params?.action) qs.set("action", params.action);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return requestJson(`/api/audit${suffix}`);
+  },
+
+  getGuardAgents(): Promise<GuardAgentsResponse> {
+    return requestJson<GuardAgentsResponse>("/api/guard/agents");
+  },
+
+  getGuardStatus(agentId: string, refresh = false): Promise<GuardStatusApiResponse> {
+    const qs = new URLSearchParams({ agentId });
+    if (refresh) qs.set("refresh", "1");
+    return requestJson<GuardStatusApiResponse>(`/api/guard/status?${qs.toString()}`);
+  },
+
+  applyGuardAction(input: {
+    agentId: string;
+    action: GuardActionType;
+    snoozeTurns?: number;
+  }): Promise<{ ok: boolean; status: GuardStatusApiResponse["status"] }> {
+    return requestJson("/api/guard/action", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify(input),
+    });
+  },
+
+  getHandoffOptions(agentId: string): Promise<HandoffOptionsResponse> {
+    const qs = new URLSearchParams({ agentId });
+    return requestJson<HandoffOptionsResponse>(`/api/handoff/options?${qs.toString()}`);
+  },
+
+  executeHandoff(input: {
+    sourceAgentId: string;
+    mode: HandoffMode;
+    startMode?: HandoffStartMode;
+    title: string;
+    targetProvider?: string;
+    slot?: string;
+    store?: string;
+    archiveSource?: boolean;
+    force?: boolean;
+    resetChain?: boolean;
+  }): Promise<HandoffExecuteResponse> {
+    return requestJson<HandoffExecuteResponse>("/api/handoff/execute", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify(input),
+    });
   },
 };

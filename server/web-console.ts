@@ -26,8 +26,11 @@ import {
   updateTriageDraftStatus,
 } from "./bots-bridge.js";
 import { fetchWorkspaceContext, invalidateContextCache } from "./context-builder.js";
+import type { ContextGuardService } from "./context-guard.js";
 import { answerGuideQuestion, getGlossaryTopics } from "./glossary-qa.js";
 import { handleMemoryStore, type SettingsReader } from "./handlers.js";
+import type { HandoffOrchestrator } from "./handoff-orchestrator.js";
+import { buildAgentDeepLink, resolveHostServerId } from "./host-identity.js";
 import {
   analyzeThought,
   buildWorkspaceInsights,
@@ -392,6 +395,8 @@ export class MemoryWebConsoleServer {
   private readonly customRegistryPath?: string;
   private readonly customAuditFilePath?: string;
   private readonly getPaseoApiDep?: () => PaseoApi | null;
+  private readonly guard?: ContextGuardService;
+  private readonly orchestrator?: HandoffOrchestrator;
   private readonly customNetworkInterfacesProvider?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
   private readonly listenHostFn: (server: Server, port: number, host: string) => Promise<number>;
   private readonly authManager: WebAuthManager;
@@ -406,6 +411,8 @@ export class MemoryWebConsoleServer {
     registryPath?: string;
     auditFilePath?: string;
     getPaseoApi?: () => PaseoApi | null;
+    guard?: ContextGuardService;
+    orchestrator?: HandoffOrchestrator;
     networkInterfacesProvider?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
     listenHost?: (server: Server, port: number, host: string) => Promise<number>;
     authManager?: WebAuthManager;
@@ -418,6 +425,8 @@ export class MemoryWebConsoleServer {
     this.customRegistryPath = deps.registryPath;
     this.customAuditFilePath = deps.auditFilePath;
     this.getPaseoApiDep = deps.getPaseoApi;
+    this.guard = deps.guard;
+    this.orchestrator = deps.orchestrator;
     this.customNetworkInterfacesProvider = deps.networkInterfacesProvider;
     this.listenHostFn = deps.listenHost ?? listenOnHost;
     this.authManager = deps.authManager ?? new WebAuthManager();
@@ -912,6 +921,314 @@ export class MemoryWebConsoleServer {
           );
           return;
         }
+      }
+
+      // Guard & Handoff APIs: protected by non-loopback 401 auth + CSRF + Origin checks above,
+      // and placed before resolveStorageProvider so remote handoff works independent of storage backend.
+      if (method === "GET" && pathname === "/api/guard/agents") {
+        if (!this.guard) {
+          sendJson(res, 503, { error: "Context guard service is not mounted" });
+          return;
+        }
+        const paseo = this.resolveLivePaseoApi();
+        const serverId = await resolveHostServerId(paseo);
+        const tracked = await this.guard.listTrackedAgentSummaries(60);
+        const merged = new Map<
+          string,
+          {
+            agentId: string;
+            title: string;
+            provider: string | null;
+            cwd: string | null;
+            updatedAt: string;
+            liveStatus: string | null;
+            status: Awaited<ReturnType<ContextGuardService["getCachedStatus"]>>;
+            deepLink: string | null;
+            latestTargetDeepLink: string | null;
+          }
+        >();
+
+        for (const item of tracked) {
+          const targetId = item.status.latestTarget?.agentId ?? item.status.handedOff?.toAgentId ?? null;
+          merged.set(item.agentId, {
+            agentId: item.agentId,
+            title: item.title,
+            provider: item.provider,
+            cwd: item.cwd,
+            updatedAt: item.updatedAt,
+            liveStatus: null,
+            status: item.status,
+            deepLink: buildAgentDeepLink(serverId, item.agentId),
+            latestTargetDeepLink: buildAgentDeepLink(serverId, targetId),
+          });
+        }
+
+        if (paseo && typeof paseo.agents?.list === "function") {
+          try {
+            const listed = await paseo.agents.list({
+              scope: "active",
+              filter: {
+                excludeSubagents: true,
+                includeBackground: false,
+                includeArchived: false,
+              },
+              order: "updated_at",
+            });
+            const entries = Array.isArray(listed?.entries) ? listed.entries.slice(0, 40) : [];
+            for (const entry of entries) {
+              const ag = (entry as { agent?: Record<string, unknown> })?.agent;
+              if (!ag || typeof ag.id !== "string" || !ag.id) continue;
+              if (ag.background === true || ag.parentAgentId) continue;
+              const existing = merged.get(ag.id);
+              const liveTitle =
+                typeof ag.title === "string" && ag.title.trim() ? ag.title.trim() : null;
+              const liveProvider =
+                typeof ag.provider === "string" && ag.provider.trim() ? ag.provider.trim() : null;
+              const liveCwd = typeof ag.cwd === "string" && ag.cwd.trim() ? ag.cwd.trim() : null;
+              const liveStatus = typeof ag.status === "string" ? ag.status : null;
+              const liveUpdated =
+                typeof ag.updatedAt === "string" && ag.updatedAt
+                  ? ag.updatedAt
+                  : existing?.updatedAt ?? new Date().toISOString();
+              if (existing) {
+                existing.title = liveTitle ?? existing.title;
+                existing.provider = liveProvider ?? existing.provider;
+                existing.cwd = liveCwd ?? existing.cwd;
+                existing.liveStatus = liveStatus;
+                if (Date.parse(liveUpdated) > Date.parse(existing.updatedAt)) {
+                  existing.updatedAt = liveUpdated;
+                }
+              } else {
+                const status = await this.guard.getCachedStatus(ag.id);
+                const targetId = status.latestTarget?.agentId ?? status.handedOff?.toAgentId ?? null;
+                merged.set(ag.id, {
+                  agentId: ag.id,
+                  title: liveTitle ?? ag.id,
+                  provider: liveProvider,
+                  cwd: liveCwd,
+                  updatedAt: liveUpdated,
+                  liveStatus,
+                  status,
+                  deepLink: buildAgentDeepLink(serverId, ag.id),
+                  latestTargetDeepLink: buildAgentDeepLink(serverId, targetId),
+                });
+              }
+            }
+          } catch {
+            // keep tracked records if paseo.agents.list fails
+          }
+        }
+
+        const levelRank: Record<string, number> = {
+          critical: 0,
+          warning: 1,
+          ok: 2,
+          locked: 3,
+        };
+        const agents = Array.from(merged.values()).sort((a, b) => {
+          const ra = levelRank[a.status.level] ?? 9;
+          const rb = levelRank[b.status.level] ?? 9;
+          if (ra !== rb) return ra - rb;
+          return Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || "");
+        });
+        sendJson(res, 200, { agents, serverId, paseoConnected: Boolean(paseo) });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/guard/status") {
+        const agentId = url.searchParams.get("agentId")?.trim() ?? "";
+        if (!agentId) {
+          sendJson(res, 400, { error: "Missing agentId query parameter" });
+          return;
+        }
+        if (!this.guard) {
+          sendJson(res, 503, { error: "Context guard service is not mounted" });
+          return;
+        }
+        const refresh = url.searchParams.get("refresh") === "1";
+        const paseo = this.resolveLivePaseoApi();
+        const status = paseo
+          ? await this.guard.getStatus(paseo, agentId, { refresh })
+          : await this.guard.getCachedStatus(agentId);
+        const rec = this.guard.getRecord(agentId);
+        const serverId = await resolveHostServerId(paseo);
+        const handedOffDeepLink = buildAgentDeepLink(serverId, status.handedOff?.toAgentId ?? null);
+        const latestTargetDeepLink = buildAgentDeepLink(
+          serverId,
+          status.latestTarget?.agentId ?? status.handedOff?.toAgentId ?? null,
+        );
+        sendJson(res, 200, {
+          status,
+          serverId,
+          agentDeepLink: buildAgentDeepLink(serverId, agentId),
+          handedOffDeepLink,
+          latestTargetDeepLink,
+          recordMeta: {
+            title: rec?.lastTitle ?? null,
+            provider: rec?.lastProvider ?? null,
+            cwd: rec?.lastCwd ?? null,
+          },
+          paseoConnected: Boolean(paseo),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/guard/action") {
+        if (!this.guard) {
+          sendJson(res, 503, { error: "Context guard service is not mounted" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
+        if (!agentId) {
+          sendJson(res, 400, { error: "Missing agentId" });
+          return;
+        }
+        const actionRaw = typeof body.action === "string" ? body.action.trim() : "";
+        const allowedActions = ["snooze", "mute", "unmute", "unlock", "cancel_pending"] as const;
+        if (!(allowedActions as readonly string[]).includes(actionRaw)) {
+          sendJson(res, 400, { error: "Unsupported guard action" });
+          return;
+        }
+        const action = actionRaw as (typeof allowedActions)[number];
+        let snoozeTurns: number | undefined;
+        if (body.snoozeTurns !== undefined && body.snoozeTurns !== null) {
+          const parsedTurns = Number(body.snoozeTurns);
+          if (!Number.isInteger(parsedTurns) || parsedTurns < 1 || parsedTurns > 200) {
+            sendJson(res, 400, { error: "snoozeTurns must be an integer between 1 and 200" });
+            return;
+          }
+          snoozeTurns = parsedTurns;
+        }
+        const status = await this.guard.applyAction(
+          this.resolveLivePaseoApi(),
+          agentId,
+          action,
+          snoozeTurns,
+        );
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: `guard-${action}`,
+            store: null,
+            status: "ok",
+            detail: `Web/mobile guard action: ${action}`,
+          },
+          auditPath,
+        );
+        sendJson(res, 200, { ok: true, status });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/handoff/options") {
+        const agentId = url.searchParams.get("agentId")?.trim() ?? "";
+        if (!agentId) {
+          sendJson(res, 400, { error: "Missing agentId query parameter" });
+          return;
+        }
+        if (!this.orchestrator) {
+          sendJson(res, 503, { error: "Handoff orchestrator is not mounted" });
+          return;
+        }
+        const paseo = this.resolveLivePaseoApi();
+        if (!paseo) {
+          sendJson(res, 503, {
+            error: "Paseo runtime API is not attached yet. Interact with any session and retry.",
+          });
+          return;
+        }
+        try {
+          const options = await this.orchestrator.getOptions(paseo, agentId);
+          const serverId = await resolveHostServerId(paseo);
+          sendJson(res, 200, {
+            ...options,
+            serverId,
+            sourceAgentDeepLink: buildAgentDeepLink(serverId, agentId),
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : "Failed to load handoff options",
+          });
+        }
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/handoff/execute") {
+        if (!this.orchestrator) {
+          sendJson(res, 503, { error: "Handoff orchestrator is not mounted" });
+          return;
+        }
+        const paseo = this.resolveLivePaseoApi();
+        if (!paseo) {
+          sendJson(res, 503, {
+            error: "Paseo runtime API is not attached yet. Interact with any session and retry.",
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const sourceAgentId =
+          typeof body.sourceAgentId === "string" ? body.sourceAgentId.trim() : "";
+        if (!sourceAgentId) {
+          sendJson(res, 400, { error: "Missing sourceAgentId" });
+          return;
+        }
+        const modeRaw = typeof body.mode === "string" ? body.mode.trim() : "fast";
+        if (modeRaw !== "refine" && modeRaw !== "fast") {
+          sendJson(res, 400, { error: "mode must be refine or fast" });
+          return;
+        }
+        const startModeRaw = typeof body.startMode === "string" ? body.startMode.trim() : "auto";
+        if (startModeRaw !== "auto" && startModeRaw !== "continue" && startModeRaw !== "standby") {
+          sendJson(res, 400, { error: "startMode must be auto, continue, or standby" });
+          return;
+        }
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        if (!title) {
+          sendJson(res, 400, { error: "Session title is required" });
+          return;
+        }
+        const targetProvider =
+          typeof body.targetProvider === "string" && body.targetProvider.trim()
+            ? body.targetProvider.trim()
+            : undefined;
+        const slot =
+          typeof body.slot === "string" && body.slot.trim() ? body.slot.trim() : undefined;
+        const store =
+          typeof body.store === "string" && isValidWritableStore(body.store)
+            ? body.store
+            : undefined;
+        const archiveSource =
+          typeof body.archiveSource === "boolean" ? body.archiveSource : undefined;
+        const force = typeof body.force === "boolean" ? body.force : undefined;
+        const resetChain = typeof body.resetChain === "boolean" ? body.resetChain : undefined;
+
+        try {
+          const result = await this.orchestrator.executeHandoff(paseo, {
+            sourceAgentId,
+            mode: modeRaw,
+            startMode: startModeRaw,
+            title,
+            targetProvider,
+            slot,
+            store,
+            archiveSource,
+            force,
+            resetChain,
+          });
+          const serverId = await resolveHostServerId(paseo);
+          const newAgentDeepLink =
+            result.newAgentDeepLink ?? buildAgentDeepLink(serverId, result.newAgentId);
+          sendJson(res, 200, {
+            ...result,
+            serverId,
+            newAgentDeepLink,
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : "Failed to execute handoff",
+          });
+        }
+        return;
       }
 
       const registryPath = this.resolveRegistryPath(settings);

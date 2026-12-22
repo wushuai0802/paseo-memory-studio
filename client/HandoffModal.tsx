@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type HandoffMode,
+  type HandoffStartMode,
   handoffExecuteRpc,
   handoffOptionsRpc,
 } from "../shared/contracts.js";
@@ -44,6 +45,8 @@ export function HandoffModal({
   });
 
   const [mode, setMode] = useState<HandoffMode>("refine");
+  const [startMode, setStartMode] = useState<HandoffStartMode>("auto");
+  const [resetChain, setResetChain] = useState(false);
   const [title, setTitle] = useState("");
   const [targetProvider, setTargetProvider] = useState("");
   const [slot, setSlot] = useState("");
@@ -56,6 +59,8 @@ export function HandoffModal({
     setTargetProvider(data.currentProvider);
     setSlot(data.suggestedSlot);
     setArchiveSource(data.archiveSourceDefault);
+    setStartMode("auto");
+    setResetChain(false);
   }, [optionsQuery.data]);
 
   const executeMutation = useMutation({
@@ -69,6 +74,8 @@ export function HandoffModal({
         store: optionsQuery.data?.scope.store,
         archiveSource,
         force,
+        startMode,
+        resetChain: resetChain || undefined,
       }),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["memory-studio"] });
@@ -270,6 +277,120 @@ export function HandoffModal({
                 }}
               />
             </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
+                {t(locale, "New Session Start Mode", "新窗口启动模式")}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {(
+                  [
+                    {
+                      value: "auto" as const,
+                      label: t(
+                        locale,
+                        `Auto (${opts.suggestedStartMode === "standby" ? "Standby" : "Continue"})`,
+                        `自动识别（推荐：${opts.suggestedStartMode === "standby" ? "待命卡片" : "立即接续"}）`,
+                      ),
+                    },
+                    {
+                      value: "standby" as const,
+                      label: t(locale, "Standby Card", "待命卡片"),
+                    },
+                    {
+                      value: "continue" as const,
+                      label: t(locale, "Continue Work", "立即接续"),
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = startMode === item.value;
+                  return (
+                    <Pressable
+                      key={item.value}
+                      accessibilityRole="button"
+                      onPress={() => setStartMode(item.value)}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                          fontSize: sm,
+                          fontWeight: active ? "600" : "400",
+                        }}
+                      >
+                        {item.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {opts.pendingDecisionReason ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+                  {t(
+                    locale,
+                    `Detected pending decision (${opts.pendingDecisionReason}) — Standby keeps options verbatim without editing files.`,
+                    `检测到待拍板选项（${opts.pendingDecisionReason}），待命模式会无损保留选项并禁改文件。`,
+                  )}
+                </Text>
+              ) : null}
+            </View>
+
+            {opts.chainAnchor ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setResetChain((v) => !v)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "500" }}>
+                    {t(locale, "Reset relay chain anchor (new task)", "重置链锚点（开启新任务）")}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+                    {t(
+                      locale,
+                      `Pinned ${opts.chainAnchor.pinnedConstraints.length} constraint(s) · Auto rounds: ${opts.chainAnchor.consecutiveAutoRounds}`,
+                      `已继承 ${opts.chainAnchor.pinnedConstraints.length} 条红线 · 连续自动轮数：${opts.chainAnchor.consecutiveAutoRounds}`,
+                    )}
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 4,
+                    borderRadius: 999,
+                    backgroundColor: resetChain ? theme.colors.accent : theme.colors.surface2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: resetChain ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                      fontSize: sm,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {resetChain
+                      ? t(locale, "Reset", "将重置")
+                      : t(locale, "Keep", "继续继承")}
+                  </Text>
+                </View>
+              </Pressable>
+            ) : null}
 
             <Pressable
               accessibilityRole="button"

@@ -1,6 +1,6 @@
 {
   "name": "paseo-memory-studio",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Cross-agent shared memory, zero-token context guard, two-mode session relay handoff, and visual memory console for Paseo.",
   "license": "Apache-2.0",
   "private": false,

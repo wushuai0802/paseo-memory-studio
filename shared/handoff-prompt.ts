@@ -134,21 +134,40 @@ export function buildRefineHandoffInstruction(input: {
   projectSlug: string;
   provider?: string | null;
   locale?: StudioLocale;
+  originRequest?: string | null;
+  pinnedConstraints?: ReadonlyArray<string>;
+  startMode?: "auto" | "standby" | "continue";
 }): string {
   const locale = input.locale ?? "en";
   const agentTag = input.provider ? `agent:${input.provider}` : "agent:paseo";
+  const constraints = (input.pinnedConstraints ?? []).filter(Boolean).slice(0, 12);
 
   if (locale === "zh-CN") {
     const focusLine = input.topic?.trim()
       ? `本次聚焦主题：${input.topic.trim()}`
       : "总结当前整体任务进度";
+    const anchorBlock =
+      input.originRequest || constraints.length > 0
+        ? [
+            "",
+            "链级锚定上下文（请勿丢失）：",
+            ...(input.originRequest ? [`- 原始目标：${input.originRequest}`] : []),
+            ...constraints.map((c) => `- 红线/约束：${c}`),
+          ]
+        : [];
+    const standbyNote =
+      input.startMode === "standby"
+        ? ["- 若当前停留在待拍板选项，请完整保留每个选项编号、差异、参数与推荐标识。"]
+        : [];
     return [
       "【仅整理交接模式｜严禁再改动项目】",
       "用户已触发阶段交接准备开启新会话。本回合你**禁止修改任何文件、禁止执行构建/部署/提交命令、禁止继续推进业务步骤**。",
       `工作目录：${input.cwd} ｜ ${focusLine}`,
+      ...anchorBlock,
       "",
       "请严格完成以下事项：",
-      "在回复正文中使用下述精确标记包裹 800–1500 字高密度 6 段式交接摘要（只写实证事实、绝对路径、关键命令结果，不要堆砌长日志；严禁包含任何 API Key、Token、Cookie、密码或私钥）：",
+      "在回复正文中使用下述精确标记包裹 800–2500 字弹性高密度 6 段式交接摘要（不注水，不删关键选项、ID 或命令结果；严禁包含任何 API Key、Token、Cookie、密码或私钥）：",
+      ...standbyNote,
       HANDOFF_SUMMARY_START,
       "## 1. 目标与背景",
       "- 本次任务核心目标与当前阶段",
@@ -170,12 +189,27 @@ export function buildRefineHandoffInstruction(input: {
   const focusLine = input.topic?.trim()
     ? `Focus topic: ${input.topic.trim()}`
     : "Summarize overall task progress";
+  const anchorBlock =
+    input.originRequest || constraints.length > 0
+      ? [
+          "",
+          "Chain-anchored context (preserve faithfully):",
+          ...(input.originRequest ? [`- Origin goal: ${input.originRequest}`] : []),
+          ...constraints.map((c) => `- Constraint: ${c}`),
+        ]
+      : [];
+  const standbyNote =
+    input.startMode === "standby"
+      ? ["- If waiting on user options, preserve every option number, trade-off, parameter, and recommendation."]
+      : [];
   return [
     "[HANDOFF SUMMARY MODE | READ-ONLY — DO NOT MODIFY PROJECT FILES]",
     "The user triggered a session relay handoff. In this turn you **MUST NOT edit files, run build/deploy/commit commands, or advance task steps**.",
     `Workspace: ${input.cwd} | ${focusLine}`,
+    ...anchorBlock,
     "",
-    "Wrap a dense, factual 6-section handoff summary inside these exact markers (verified facts, file paths, command results only; never include API keys, tokens, cookies, passwords, or private keys):",
+    "Wrap a dense, factual 6-section handoff summary (roughly 800-2500 chars; no fluff, never drop option IDs, commit hashes, or verification results; never include API keys, tokens, cookies, passwords, or private keys) inside these exact markers:",
+    ...standbyNote,
     HANDOFF_SUMMARY_START,
     "## 1. Goal & Context",
     "- Core objective and current milestone",
@@ -221,23 +255,39 @@ export function buildNewAgentBootstrapPrompt(input: {
   sourceAgentId: string;
   sourceTitle?: string | null;
   mode: "refine" | "fast";
+  startMode?: "standby" | "continue";
   summaryMarkdown: string;
   memoryHash?: string | null;
   slot?: string | null;
   store?: string | null;
   archivePath?: string | null;
+  originRequest?: string | null;
+  pinnedConstraints?: ReadonlyArray<string>;
+  tailOptionsExcerpt?: string | null;
+  gitBranch?: string | null;
+  worktreePath?: string | null;
   locale?: StudioLocale;
 }): string {
   const locale = input.locale ?? "en";
+  const startMode = input.startMode ?? "continue";
+  const constraints = (input.pinnedConstraints ?? []).filter(Boolean).slice(0, 16);
 
   if (locale === "zh-CN") {
     const modeLabel = input.mode === "refine" ? "精炼接力（Mode A）" : "零额度快切提取（Mode B）";
+    const startLabel = startMode === "standby" ? "待命接收卡片（standby）" : "立即接续（continue）";
     const lines = [
       `# ${input.title}`,
       "",
-      `- **接力轮次**: 第 ${input.relayRound} 轮（${modeLabel}）`,
+      `- **接力轮次**: 第 ${input.relayRound} 轮（${modeLabel} · ${startLabel}）`,
       `- **来源会话**: ${input.sourceTitle?.trim() || input.sourceAgentId} (\`${input.sourceAgentId}\`)`,
     ];
+    if (input.gitBranch || input.worktreePath) {
+      lines.push(
+        `- **Git 快照**: branch=\`${input.gitBranch ?? "detached"}\`${
+          input.worktreePath ? ` · worktree=\`${input.worktreePath}\`` : ""
+        }`,
+      );
+    }
     if (input.store || input.slot || input.memoryHash) {
       lines.push(
         `- **共享记忆定位**: store=\`${input.store ?? "default"}\` ｜ slot=\`${input.slot ?? "-"}\` ｜ hash=\`${input.memoryHash ? `#${input.memoryHash.slice(0, 8)}` : "未入库(已保留本地备份)"}\``,
@@ -246,11 +296,39 @@ export function buildNewAgentBootstrapPrompt(input: {
     if (input.archivePath) {
       lines.push(`- **本地交接归档**: \`${input.archivePath}\``);
     }
+    if (input.originRequest || constraints.length > 0) {
+      lines.push("", "### 链级锚定目标与红线");
+      if (input.originRequest) {
+        lines.push(`- **原始目标**: ${input.originRequest}`);
+      }
+      for (const c of constraints) {
+        lines.push(`- **红线约束**: ${c}`);
+      }
+    }
+    lines.push("", "---", "", input.summaryMarkdown.trim());
+
+    if (startMode === "standby") {
+      if (input.tailOptionsExcerpt?.trim()) {
+        lines.push(
+          "",
+          "---",
+          "",
+          "### 来源会话末尾待拍板选项（无损摘录）",
+          input.tailOptionsExcerpt.trim(),
+        );
+      }
+      lines.push(
+        "",
+        "---",
+        "",
+        "【Standby 待命接收指令】当前来源会话正停在等待用户确认/收口阶段。",
+        "1. 本回合**严禁调用任何工具、严禁修改文件、严禁执行命令**。",
+        "2. 请仅输出一张 6–10 行极简「交接接收卡片」：一句话现状 + 完整无损保留全部待选选项/编号/关键 ID/推荐标识 + 上述归档指针，然后停下来等待用户指示。",
+      );
+      return lines.join("\n");
+    }
+
     lines.push(
-      "",
-      "---",
-      "",
-      input.summaryMarkdown.trim(),
       "",
       "---",
       "",
@@ -261,12 +339,20 @@ export function buildNewAgentBootstrapPrompt(input: {
 
   const modeLabel =
     input.mode === "refine" ? "Refined Summary (Mode A)" : "Zero-Token Fast Extract (Mode B)";
+  const startLabel = startMode === "standby" ? "standby card" : "continue";
   const lines = [
     `# ${input.title}`,
     "",
-    `- **Relay Round**: Round ${input.relayRound} (${modeLabel})`,
+    `- **Relay Round**: Round ${input.relayRound} (${modeLabel} | ${startLabel})`,
     `- **Source Session**: ${input.sourceTitle?.trim() || input.sourceAgentId} (\`${input.sourceAgentId}\`)`,
   ];
+  if (input.gitBranch || input.worktreePath) {
+    lines.push(
+      `- **Git Snapshot**: branch=\`${input.gitBranch ?? "detached"}\`${
+        input.worktreePath ? ` | worktree=\`${input.worktreePath}\`` : ""
+      }`,
+    );
+  }
   if (input.store || input.slot || input.memoryHash) {
     lines.push(
       `- **Memory Pointer**: store=\`${input.store ?? "default"}\` | slot=\`${input.slot ?? "-"}\` | hash=\`${input.memoryHash ? `#${input.memoryHash.slice(0, 8)}` : "local-archive-only"}\``,
@@ -275,11 +361,39 @@ export function buildNewAgentBootstrapPrompt(input: {
   if (input.archivePath) {
     lines.push(`- **Local Archive**: \`${input.archivePath}\``);
   }
+  if (input.originRequest || constraints.length > 0) {
+    lines.push("", "### Chain-Anchored Goal & Constraints");
+    if (input.originRequest) {
+      lines.push(`- **Origin Goal**: ${input.originRequest}`);
+    }
+    for (const c of constraints) {
+      lines.push(`- **Constraint**: ${c}`);
+    }
+  }
+  lines.push("", "---", "", input.summaryMarkdown.trim());
+
+  if (startMode === "standby") {
+    if (input.tailOptionsExcerpt?.trim()) {
+      lines.push(
+        "",
+        "---",
+        "",
+        "### Source Session Trailing Options (Lossless Excerpt)",
+        input.tailOptionsExcerpt.trim(),
+      );
+    }
+    lines.push(
+      "",
+      "---",
+      "",
+      "[STANDBY MODE] The source session stopped while awaiting user confirmation or next direction.",
+      "1. Do **NOT** call tools, modify files, or run commands in this turn.",
+      "2. Reply with a compact 6-10 line handoff receipt card: one-line status + all pending options/IDs/parameters/recommendations preserved verbatim + the archive path above, then wait for the user.",
+    );
+    return lines.join("\n");
+  }
+
   lines.push(
-    "",
-    "---",
-    "",
-    input.summaryMarkdown.trim(),
     "",
     "---",
     "",
@@ -297,26 +411,41 @@ export function buildLockedSystemPrompt(input: {
   toTitle: string;
   relayRound: number;
   handedOffAt: string;
+  latestTargetAgentId?: string | null;
+  latestTargetTitle?: string | null;
+  latestRelayRound?: number | null;
   locale?: StudioLocale;
 }): string {
   const locale = input.locale ?? "en";
+  const hasNewerTip =
+    Boolean(input.latestTargetAgentId) && input.latestTargetAgentId !== input.toAgentId;
+  const targetId = hasNewerTip ? input.latestTargetAgentId! : input.toAgentId;
+  const targetTitle = hasNewerTip ? input.latestTargetTitle || targetId : input.toTitle;
+  const targetRound = hasNewerTip ? input.latestRelayRound ?? input.relayRound : input.relayRound;
+
   if (locale === "zh-CN") {
+    const chainNote = hasNewerTip
+      ? `（直接下一跳为「${input.toTitle}」，当前接力链最新终点为第 ${targetRound} 轮「${targetTitle}」\`${targetId}\`）`
+      : `（第 ${targetRound} 轮「${targetTitle}」\`${targetId}\`）`;
     return [
       "<session-handoff-locked>",
-      `当前会话 (${input.sourceAgentId}) 已于 ${input.handedOffAt} 交接至第 ${input.relayRound} 轮新会话「${input.toTitle}」(${input.toAgentId})，原对话处于锁定保护状态。`,
+      `当前会话 (${input.sourceAgentId}) 已于 ${input.handedOffAt} 交接并处于锁定保护状态${chainNote}。`,
       "执行红线：",
       "1. 严禁继续在当前会话修改文件、执行命令、提交代码或推进原任务，防止与新会话产生状态分叉。",
-      "2. 仅简短提示用户前往新会话继续（除非用户明确要求在原会话解锁继续，且已在 Paseo 面板点击「解除锁定」）。",
+      `2. 若收到交接前排队或补充的用户指令，请原样引导用户前往最新会话「${targetTitle}」(${targetId}) 继续（不要在原窗擅自执行改动，除非用户已在 Paseo 面板点击「解除锁定」）。`,
       "</session-handoff-locked>",
     ].join("\n");
   }
 
+  const chainNote = hasNewerTip
+    ? ` (direct hop: "${input.toTitle}", latest relay tip: Round ${targetRound} "${targetTitle}" \`${targetId}\`)`
+    : ` (Round ${targetRound} "${targetTitle}" \`${targetId}\`)`;
   return [
     "<session-handoff-locked>",
-    `This session (${input.sourceAgentId}) was handed off at ${input.handedOffAt} to Round ${input.relayRound} "${input.toTitle}" (${input.toAgentId}) and is now read-only locked.`,
+    `This session (${input.sourceAgentId}) was handed off at ${input.handedOffAt} and is now read-only locked${chainNote}.`,
     "Guardrails:",
     "1. Do NOT modify files, run commands, commit changes, or advance work in this locked session.",
-    "2. Briefly direct the user to continue in the new relay session unless they explicitly unlock this session in Memory Studio.",
+    `2. Direct the user (and preserve any queued follow-up verbatim) to the latest relay session "${targetTitle}" (${targetId}) unless they explicitly unlock this session in Memory Studio.`,
     "</session-handoff-locked>",
   ].join("\n");
 }

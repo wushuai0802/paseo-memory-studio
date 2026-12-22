@@ -108,6 +108,10 @@ function HandoffFooterBody({ agentId, host, theme }: PluginChatFooterItemProps) 
 
   if (status.level === "locked" && status.handedOff) {
     const info = status.handedOff;
+    const targetId = status.latestTarget?.agentId ?? info.toAgentId;
+    const targetTitle = status.latestTarget?.title ?? info.toTitle;
+    const targetRound = status.latestTarget?.relayRound ?? info.relayRound;
+    const hasNewerTip = targetId !== info.toAgentId;
     return (
       <View
         style={{
@@ -125,22 +129,26 @@ function HandoffFooterBody({ agentId, host, theme }: PluginChatFooterItemProps) 
           <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600", flex: 1 }}>
             {t(
               locale,
-              `Session handed off & locked -> ${info.toTitle}`,
-              `原对话已交接并锁定 → ${info.toTitle}`,
+              `Session handed off & locked -> ${targetTitle}`,
+              `原对话已交接并锁定 → ${targetTitle}`,
             )}
           </Text>
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
           {t(
             locale,
-            `Round ${info.relayRound} · Continue work in the new session to prevent state drift.`,
-            `第 ${info.relayRound} 轮接力 · 请前往新窗口继续推进，避免旧窗口改动造成分叉。`,
+            `${hasNewerTip ? `Latest tip: Round ${targetRound}` : `Round ${targetRound}`} · Continue work in the new session to prevent state drift.${
+              status.pendingArchive ? " Source archive deferred until this turn finishes (click Unlock to cancel)." : ""
+            }`,
+            `${hasNewerTip ? `最新终点：第 ${targetRound} 轮` : `第 ${targetRound} 轮接力`} · 请前往新窗口继续推进，避免旧窗口改动造成分叉。${
+              status.pendingArchive ? " 原窗运行中，待本轮结束后自动归档（点击解除锁定可取消）。" : ""
+            }`,
           )}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <Pressable
             accessibilityRole="button"
-            onPress={() => openTargetAgent(info.toAgentId)}
+            onPress={() => openTargetAgent(targetId)}
             style={{
               paddingHorizontal: 12,
               paddingVertical: 6,
@@ -149,7 +157,9 @@ function HandoffFooterBody({ agentId, host, theme }: PluginChatFooterItemProps) 
             }}
           >
             <Text style={{ color: theme.colors.accentForeground, fontSize: sm, fontWeight: "600" }}>
-              {t(locale, "Open New Session", "打开新对话")}
+              {hasNewerTip
+                ? t(locale, "Open Latest Session", "打开最新对话")
+                : t(locale, "Open New Session", "打开新对话")}
             </Text>
           </Pressable>
           <Pressable

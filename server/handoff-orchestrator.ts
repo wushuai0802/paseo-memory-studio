@@ -11,17 +11,30 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 import {
   HANDOFF_TIMELINE_KIND,
   HANDOFF_TIMELINE_VERSION,
+  type AgentGuardStatus,
+  type HandoffChainAnchor,
   type HandoffLinkInfo,
   type HandoffMode,
   type HandoffProviderOption,
+  type HandoffStartMode,
   type HandoffTimelineData,
   type MemoryStudioSettingsValues,
   type PendingHandoff,
+  type ResolvedStartMode,
 } from "../shared/contracts.js";
+import {
+  detectPendingUserDecision,
+  evaluateSummaryQuality,
+  extractOriginRequest,
+  extractPinnedConstraintsFromSummary,
+  mergePinnedConstraints,
+  truncateSmartMarkdown,
+} from "../shared/handoff-intelligence.js";
 import {
   buildNewAgentBootstrapPrompt,
   buildRefineHandoffInstruction,
@@ -102,6 +115,89 @@ export function formatProviderSpec(provider: string, model: string | null | unde
   return `${cleanProvider}/${cleanModel}`;
 }
 
+export interface GitWorkspaceSnapshot {
+  branch: string | null;
+  worktreePath: string | null;
+  isWorktree: boolean;
+}
+
+/**
+ * Pure filesystem Git branch and linked-worktree probe (zero external subprocesses).
+ */
+export function readGitWorkspaceSnapshot(cwd: string): GitWorkspaceSnapshot {
+  const empty: GitWorkspaceSnapshot = { branch: null, worktreePath: null, isWorktree: false };
+  if (!cwd || !cwd.trim()) return empty;
+  let dir = resolve(cwd);
+
+  for (let depth = 0; depth < 8; depth += 1) {
+    const gitEntry = join(dir, ".git");
+    if (existsSync(gitEntry)) {
+      try {
+        const st = lstatSync(gitEntry);
+        let headPath: string | null = null;
+        let isWorktree = false;
+
+        if (st.isDirectory()) {
+          headPath = join(gitEntry, "HEAD");
+        } else if (st.isFile()) {
+          const pointer = readFileSync(gitEntry, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/i.exec(pointer);
+          if (match?.[1]?.trim()) {
+            const gitDir = resolve(dir, match[1].trim());
+            headPath = join(gitDir, "HEAD");
+            isWorktree = /[\\/]worktrees[\\/]/i.test(gitDir);
+          }
+        }
+
+        if (headPath && existsSync(headPath)) {
+          const headRaw = readFileSync(headPath, "utf8").trim();
+          const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headRaw);
+          const branch = refMatch?.[1]?.trim() || (headRaw ? headRaw.slice(0, 7) : null);
+          return {
+            branch,
+            worktreePath: isWorktree ? dir : null,
+            isWorktree,
+          };
+        }
+      } catch {
+        return empty;
+      }
+      return empty;
+    }
+
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  return empty;
+}
+
+/**
+ * Detects HTTP 400/404/422 or explicit invalid/unsupported model errors for graceful fallback.
+ */
+export function isModelValidationError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === "object" && err !== null && "message" in err
+        ? String((err as { message?: unknown }).message ?? "")
+        : String(err ?? "");
+  const status =
+    typeof err === "object" && err !== null && "status" in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+
+  const hasModelTerm = /\bmodel\b/i.test(msg);
+  if (hasModelTerm && /(?:not\s+found|invalid|unknown|unsupported|unavailable|deprecated)/i.test(msg)) {
+    return true;
+  }
+  if ((status === 400 || status === 404 || status === 422) && hasModelTerm) {
+    return true;
+  }
+  return /\b(?:400|404|422)\b/.test(msg) && hasModelTerm;
+}
+
 export interface HandoffExecutionResult {
   ok: boolean;
   stage: "queued_refine" | "completed" | "already_handed_off" | "error";
@@ -112,6 +208,9 @@ export interface HandoffExecutionResult {
   archivePath: string | null;
   sourceArchived: boolean;
   message: string;
+  resolvedStartMode?: ResolvedStartMode;
+  archiveDeferred?: boolean;
+  modelFallbackUsed?: boolean;
 }
 
 /**
@@ -394,6 +493,48 @@ export class HandoffOrchestrator {
     return 1;
   }
 
+  private async readTailContext(
+    paseo: PaseoApi,
+    agentId: string,
+    limit = 60,
+  ): Promise<{
+    entries: Array<{ item: AgentTimelineItem }>;
+    firstUserText: string | null;
+    lastAssistantText: string | null;
+  }> {
+    const handle = paseo.agents.ref(agentId);
+    let entries: Array<{ item: AgentTimelineItem }> = [];
+    try {
+      const tailPage = await handle.timeline.refetch({ direction: "tail", limit });
+      entries = Array.isArray(tailPage?.entries) ? tailPage.entries : [];
+      if (tailPage?.hasOlder && tailPage.startCursor) {
+        const headPage = await handle.timeline.refetch({
+          direction: "before",
+          cursor: tailPage.startCursor,
+          limit: 10,
+        });
+        const older = Array.isArray(headPage?.entries) ? headPage.entries : [];
+        if (older.length > 0) {
+          entries = [...older, ...entries];
+        }
+      }
+    } catch {
+      entries = [];
+    }
+
+    let firstUserText: string | null = null;
+    let lastAssistantText: string | null = null;
+    for (const { item } of entries) {
+      if (item.type === "user_message" && item.text?.trim() && !firstUserText) {
+        firstUserText = item.text.trim();
+      }
+      if (item.type === "assistant_message" && item.text?.trim()) {
+        lastAssistantText = item.text.trim();
+      }
+    }
+    return { entries, firstUserText, lastAssistantText };
+  }
+
   public async getOptions(paseo: PaseoApi, agentId: string) {
     const settings = await this.getSettings();
     const locale: StudioLocale = settings.locale ?? "en";
@@ -413,6 +554,10 @@ export class HandoffOrchestrator {
       snapshot.provider,
       snapshot.model ?? snapshot.runtimeInfo?.model ?? null,
     );
+
+    const tailCtx = await this.readTailContext(paseo, snapshot.id, 12);
+    const decision = detectPendingUserDecision(tailCtx.lastAssistantText);
+    const chainAnchor = this.guard.getChainAnchor(snapshot.id);
 
     const options: HandoffProviderOption[] = [
       {
@@ -488,6 +633,9 @@ export class HandoffOrchestrator {
       suggestedSlot: `${scope.slotPrefix}master`,
       archiveSourceDefault: settings.handoffArchiveSourceDefault,
       providers: options,
+      suggestedStartMode: decision.isPendingDecision ? ("standby" as const) : ("continue" as const),
+      pendingDecisionReason: decision.reason,
+      chainAnchor,
     };
   }
 
@@ -502,25 +650,31 @@ export class HandoffOrchestrator {
       store?: WritableStore;
       archiveSource?: boolean;
       force?: boolean;
+      startMode?: HandoffStartMode;
+      resetChain?: boolean;
+      autoTriggered?: boolean;
     },
   ): Promise<HandoffExecutionResult> {
     const settings = await this.getSettings();
     const locale: StudioLocale = settings.locale ?? "en";
     const existingLock = this.guard.getLockedInfo(input.sourceAgentId);
     if (existingLock && input.force !== true) {
+      const latest = this.guard.resolveLatestHandoffTarget(input.sourceAgentId);
+      const targetId = latest?.agentId ?? existingLock.toAgentId;
+      const targetTitle = latest?.title ?? existingLock.toTitle;
       return {
         ok: true,
         stage: "already_handed_off",
-        newAgentId: existingLock.toAgentId,
-        newTitle: existingLock.toTitle,
-        relayRound: existingLock.relayRound,
+        newAgentId: targetId,
+        newTitle: targetTitle,
+        relayRound: latest?.relayRound ?? existingLock.relayRound,
         memoryHash: existingLock.memoryHash,
         archivePath: existingLock.archivePath,
         sourceArchived: false,
         message: t(
           locale,
-          `This session was already handed off to "${existingLock.toTitle}".`,
-          `该会话已于此前交接至「${existingLock.toTitle}」，已直接返回既有新会话。`,
+          `This session was already handed off to "${targetTitle}".`,
+          `该会话已于此前交接至「${targetTitle}」，已直接返回既有新会话。`,
         ),
       };
     }
@@ -542,6 +696,8 @@ export class HandoffOrchestrator {
     const slot = (input.slot || `${scope.slotPrefix}master`).trim();
     const archiveSource = input.archiveSource ?? settings.handoffArchiveSourceDefault;
     const targetProvider = (input.targetProvider || "").trim() || null;
+    const requestedStartMode: HandoffStartMode = input.startMode ?? "auto";
+    const prevAnchor = input.resetChain ? null : this.guard.getChainAnchor(snapshot.id);
 
     if (input.mode === "refine") {
       const pending: PendingHandoff = {
@@ -552,6 +708,9 @@ export class HandoffOrchestrator {
         archiveSource,
         relayRound,
         startedAt: new Date().toISOString(),
+        startMode: requestedStartMode,
+        autoTriggered: Boolean(input.autoTriggered),
+        resetChain: Boolean(input.resetChain),
       };
       await this.guard.setPendingHandoff(input.sourceAgentId, pending);
       try {
@@ -564,6 +723,9 @@ export class HandoffOrchestrator {
           projectSlug: scope.projectSlug,
           provider: snapshot.provider,
           locale,
+          originRequest: prevAnchor?.originRequest ?? null,
+          pinnedConstraints: prevAnchor?.pinnedConstraints ?? [],
+          startMode: requestedStartMode,
         });
         await handle.send(refinePrompt, { activeTurnBehavior: "queue" });
       } catch (err) {
@@ -594,7 +756,13 @@ export class HandoffOrchestrator {
 
     const release = this.acquireMutex(input.sourceAgentId);
     try {
-      const summary = await this.extractFastSummary(paseo, snapshot, locale);
+      const tailCtx = await this.readTailContext(paseo, snapshot.id, 60);
+      const summary = buildFastSummaryFromTimeline({
+        entries: tailCtx.entries,
+        sourceTitle: snapshot.title || snapshot.id,
+        cwd: snapshot.cwd,
+        locale,
+      });
       return await this.finalizeHandoff(paseo, {
         snapshot,
         mode: "fast",
@@ -605,9 +773,46 @@ export class HandoffOrchestrator {
         targetProvider,
         archiveSource,
         summaryMarkdown: summary,
+        startMode: requestedStartMode,
+        autoTriggered: Boolean(input.autoTriggered),
+        resetChain: Boolean(input.resetChain),
+        firstUserText: tailCtx.firstUserText,
+        lastAssistantText: tailCtx.lastAssistantText,
       });
     } finally {
       release();
+    }
+  }
+
+  public async maybeAutoHandoff(
+    paseo: PaseoApi,
+    agentId: string,
+    status: AgentGuardStatus,
+    _snapshot: PaseoAgent,
+  ): Promise<HandoffExecutionResult | null> {
+    const settings = await this.getSettings();
+    if (settings.handoffAutoMode !== "auto") return null;
+    if (this.guard.getLockedInfo(agentId)) return null;
+
+    const tailCtx = await this.readTailContext(paseo, agentId, 16);
+    const decision = detectPendingUserDecision(tailCtx.lastAssistantText);
+    if (
+      decision.isPendingDecision &&
+      status.level !== "critical" &&
+      !settings.handoffAutoStandbyOnSoftStop
+    ) {
+      return null;
+    }
+
+    try {
+      return await this.executeHandoff(paseo, {
+        sourceAgentId: agentId,
+        mode: "fast",
+        startMode: decision.isPendingDecision ? "standby" : "continue",
+        autoTriggered: true,
+      });
+    } catch {
+      return null;
     }
   }
 
@@ -656,10 +861,31 @@ export class HandoffOrchestrator {
         extracted = "";
       }
 
+      const tailCtx = await this.readTailContext(paseo, snapshot.id, 60);
+      const fastFallback = buildFastSummaryFromTimeline({
+        entries: tailCtx.entries,
+        sourceTitle: snapshot.title || snapshot.id,
+        cwd: snapshot.cwd,
+        locale,
+      });
+
       let finalMode: HandoffMode = "refine";
       if (extracted.trim().length < 80) {
-        extracted = await this.extractFastSummary(paseo, snapshot, locale);
+        extracted = fastFallback;
         finalMode = "fast";
+      } else {
+        const quality = evaluateSummaryQuality(extracted, { expectConcreteAnchors: true });
+        if (quality.sectionCount < 2) {
+          extracted = fastFallback;
+          finalMode = "fast";
+        } else if (!quality.hasConcreteAnchors) {
+          const anchorAppendix = truncateSmartMarkdown(fastFallback, 1200);
+          extracted = `${extracted.trim()}\n\n---\n\n${t(
+            locale,
+            "### Grounded Timeline Fact Supplement",
+            "### 自动补齐的时间线事实锚点",
+          )}\n${anchorAppendix}`;
+        }
       }
 
       return await this.finalizeHandoff(paseo, {
@@ -672,6 +898,11 @@ export class HandoffOrchestrator {
         targetProvider: pending.targetProvider,
         archiveSource: pending.archiveSource,
         summaryMarkdown: extracted,
+        startMode: pending.startMode ?? "auto",
+        autoTriggered: Boolean(pending.autoTriggered),
+        resetChain: Boolean(pending.resetChain),
+        firstUserText: tailCtx.firstUserText,
+        lastAssistantText: tailCtx.lastAssistantText,
       });
     } catch (err) {
       await this.guard.setPendingHandoff(
@@ -780,6 +1011,65 @@ export class HandoffOrchestrator {
     return filePath;
   }
 
+  private async createRelayAgentWithFallback(
+    paseo: PaseoApi,
+    input: {
+      snapshot: PaseoAgent;
+      idempotencyKey: string;
+      title: string;
+      agentConfig: {
+        provider: string;
+        modeId?: string;
+        thinkingOptionId?: string;
+        options?: Record<string, unknown>;
+      };
+      prompt: string;
+      metadata: Record<string, JsonValue>;
+    },
+  ) {
+    const createOnce = async (cfg: typeof input.agentConfig) => {
+      if (input.snapshot.workspaceId) {
+        return paseo.workspaces.ref(input.snapshot.workspaceId).agents.create({
+          idempotencyKey: input.idempotencyKey,
+          title: input.title,
+          config: cfg,
+          prompt: input.prompt,
+          metadata: input.metadata,
+        });
+      }
+      return paseo.agents.create({
+        idempotencyKey: input.idempotencyKey,
+        cwd: input.snapshot.cwd,
+        title: input.title,
+        config: cfg,
+        prompt: input.prompt,
+        metadata: input.metadata,
+      });
+    };
+
+    try {
+      const handle = await createOnce(input.agentConfig);
+      return { handle, modelFallbackUsed: false };
+    } catch (err) {
+      const parsed = splitProviderSpec(input.agentConfig.provider);
+      if (parsed.model && isModelValidationError(err)) {
+        const fallbackConfig: typeof input.agentConfig = {
+          provider: parsed.provider,
+          ...(input.agentConfig.modeId ? { modeId: input.agentConfig.modeId } : {}),
+        };
+        const handle = await createOnce(fallbackConfig);
+        appendAuditEvent({
+          source: "paseo-handoff",
+          action: "handoff",
+          status: "ok",
+          detail: `Model "${input.agentConfig.provider}" rejected; fell back to provider default "${parsed.provider}"`,
+        });
+        return { handle, modelFallbackUsed: true };
+      }
+      throw err;
+    }
+  }
+
   private async finalizeHandoff(
     paseo: PaseoApi,
     input: {
@@ -792,6 +1082,11 @@ export class HandoffOrchestrator {
       targetProvider: string | null;
       archiveSource: boolean;
       summaryMarkdown: string;
+      startMode?: HandoffStartMode;
+      autoTriggered?: boolean;
+      resetChain?: boolean;
+      firstUserText?: string | null;
+      lastAssistantText?: string | null;
     },
   ): Promise<HandoffExecutionResult> {
     const settings = await this.getSettings();
@@ -802,6 +1097,44 @@ export class HandoffOrchestrator {
     });
     const sourceTitle = snapshot.title || scope.label;
     const sanitized = redactSecrets(input.summaryMarkdown).text;
+
+    const decision = detectPendingUserDecision(input.lastAssistantText);
+    const requestedStart: HandoffStartMode = input.startMode ?? "auto";
+    const resolvedStartMode: ResolvedStartMode =
+      requestedStart === "standby"
+        ? "standby"
+        : requestedStart === "continue"
+          ? "continue"
+          : decision.isPendingDecision
+            ? "standby"
+            : "continue";
+
+    const prevAnchor = input.resetChain ? null : this.guard.getChainAnchor(snapshot.id);
+    const originRequest =
+      prevAnchor?.originRequest?.trim() ||
+      extractOriginRequest({
+        firstUserText: input.firstUserText,
+        summaryMarkdown: sanitized,
+        fallbackTitle: sourceTitle,
+      });
+    const extractedConstraints = extractPinnedConstraintsFromSummary(sanitized, 16);
+    const pinnedConstraints = mergePinnedConstraints(
+      prevAnchor?.pinnedConstraints ?? [],
+      extractedConstraints,
+      16,
+    );
+    const nextConsecutiveAutoRounds =
+      input.autoTriggered && resolvedStartMode === "continue"
+        ? (prevAnchor?.consecutiveAutoRounds ?? 0) + 1
+        : 0;
+    const chainAnchor: HandoffChainAnchor = {
+      chainId: prevAnchor?.chainId || `chain-${randomBytes(6).toString("hex")}`,
+      originRequest,
+      pinnedConstraints,
+      consecutiveAutoRounds: nextConsecutiveAutoRounds,
+    };
+
+    const gitSnapshot = readGitWorkspaceSnapshot(snapshot.cwd);
 
     let memoryHash: string | null = null;
     if (scope.sensitiveBlocked) {
@@ -918,11 +1251,17 @@ export class HandoffOrchestrator {
       sourceAgentId: snapshot.id,
       sourceTitle,
       mode: input.mode,
+      startMode: resolvedStartMode,
       summaryMarkdown: sanitized,
       memoryHash,
       slot: input.slot,
       store: input.store,
       archivePath,
+      originRequest: chainAnchor.originRequest || null,
+      pinnedConstraints: chainAnchor.pinnedConstraints,
+      tailOptionsExcerpt: resolvedStartMode === "standby" ? decision.tailOptionsExcerpt : null,
+      gitBranch: gitSnapshot.branch,
+      worktreePath: gitSnapshot.worktreePath,
       locale,
     });
 
@@ -931,36 +1270,31 @@ export class HandoffOrchestrator {
       fromTitle: sourceTitle,
       relayRound: input.relayRound,
       mode: input.mode,
+      startMode: resolvedStartMode,
+      chainId: chainAnchor.chainId,
       memoryHash,
       handedOffAt: new Date().toISOString(),
     };
 
     const idempotencyKey = `handoff:${snapshot.id}:r${input.relayRound}:${input.mode}`;
-    let createdHandle;
-    if (snapshot.workspaceId) {
-      createdHandle = await paseo.workspaces.ref(snapshot.workspaceId).agents.create({
+    const { handle: createdHandle, modelFallbackUsed } = await this.createRelayAgentWithFallback(
+      paseo,
+      {
+        snapshot,
         idempotencyKey,
         title: input.title,
-        config: agentConfig,
+        agentConfig,
         prompt: bootstrapPrompt,
         metadata: {
           "memoryStudio.handoffFrom": handoffFromMeta,
         },
-      });
-    } else {
-      createdHandle = await paseo.agents.create({
-        idempotencyKey,
-        cwd: snapshot.cwd,
-        title: input.title,
-        config: agentConfig,
-        prompt: bootstrapPrompt,
-        metadata: {
-          "memoryStudio.handoffFrom": handoffFromMeta,
-        },
-      });
-    }
+      },
+    );
 
     const newAgentId = createdHandle.id;
+    if (!newAgentId || newAgentId === snapshot.id) {
+      throw new Error("Self-link handoff detected (created agent matches source agent); aborted.");
+    }
     const handedOffAt = new Date().toISOString();
 
     if (archivePath) {
@@ -986,6 +1320,8 @@ export class HandoffOrchestrator {
       memoryHash,
       archivePath,
       handedOffAt,
+      startMode: resolvedStartMode,
+      chainId: chainAnchor.chainId,
     };
 
     await this.guard.recordHandedOff({
@@ -993,6 +1329,7 @@ export class HandoffOrchestrator {
       link: linkInfo,
       newAgentId,
       sourceTitle,
+      chainAnchor,
     });
 
     try {
@@ -1014,6 +1351,7 @@ export class HandoffOrchestrator {
       memoryHash,
       archivePath,
       at: handedOffAt,
+      startMode: resolvedStartMode,
     };
     const incomingData: HandoffTimelineData = {
       direction: "incoming",
@@ -1026,6 +1364,7 @@ export class HandoffOrchestrator {
       memoryHash,
       archivePath,
       at: handedOffAt,
+      startMode: resolvedStartMode,
     };
 
     await Promise.allSettled([
@@ -1046,12 +1385,19 @@ export class HandoffOrchestrator {
     ]);
 
     let sourceArchived = false;
+    let archiveDeferred = false;
     if (input.archiveSource) {
-      try {
-        await paseo.agents.ref(snapshot.id).archive();
-        sourceArchived = true;
-      } catch {
-        sourceArchived = false;
+      const liveStatus = (snapshot as { status?: string }).status;
+      if (liveStatus === "running" || liveStatus === "initializing") {
+        archiveDeferred = true;
+        await this.guard.setPendingArchive(snapshot.id, true);
+      } else {
+        try {
+          await paseo.agents.ref(snapshot.id).archive();
+          sourceArchived = true;
+        } catch {
+          sourceArchived = false;
+        }
       }
     }
 
@@ -1064,10 +1410,27 @@ export class HandoffOrchestrator {
       memoryHash,
       archivePath,
       sourceArchived,
+      resolvedStartMode,
+      archiveDeferred,
+      modelFallbackUsed,
       message: t(
         locale,
-        `Created Round ${input.relayRound} handoff session "${input.title}"${sourceArchived ? " and archived source." : " and locked source."}`,
-        `已创建第 ${input.relayRound} 轮交接会话「${input.title}」${sourceArchived ? "并归档原窗口" : "并锁定原窗口"}。`,
+        `Created Round ${input.relayRound} handoff session "${input.title}" (${resolvedStartMode})${
+          sourceArchived
+            ? " and archived source."
+            : archiveDeferred
+              ? " and scheduled source archive after current turn settles."
+              : " and locked source."
+        }`,
+        `已创建第 ${input.relayRound} 轮交接会话「${input.title}」（${
+          resolvedStartMode === "standby" ? "待命卡片" : "立即接续"
+        }）${
+          sourceArchived
+            ? "并归档原窗口"
+            : archiveDeferred
+              ? "并将在原窗当前回合结束后自动归档"
+              : "并锁定原窗口"
+        }。`,
       ),
     };
   }

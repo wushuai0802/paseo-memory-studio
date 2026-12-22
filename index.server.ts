@@ -216,6 +216,7 @@ export default function contribute(server: PluginServerContext) {
     const cfg = await readSettings();
     const locked = guard.getLockedInfo(request.agentId) ?? readLockedMetadata(request.metadata);
     if (locked) {
+      const latest = guard.resolveLatestHandoffTarget(request.agentId);
       return {
         ...request,
         appendSystemPrompt: [
@@ -226,6 +227,9 @@ export default function contribute(server: PluginServerContext) {
             toTitle: locked.toTitle,
             relayRound: locked.relayRound,
             handedOffAt: locked.handedOffAt,
+            latestTargetAgentId: latest?.agentId ?? null,
+            latestTargetTitle: latest?.title ?? null,
+            latestRelayRound: latest?.relayRound ?? null,
             locale: cfg.locale,
           }),
         ],
@@ -301,9 +305,16 @@ export default function contribute(server: PluginServerContext) {
 
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, context) => {
     webConsole.attachPaseoApi(context?.paseo);
-    await guard.onTurnAfter(payload, context, async (agentId, pending, turnId) => {
-      await orchestrator.completePendingRefine(context.paseo, agentId, pending, turnId);
-    });
+    await guard.onTurnAfter(
+      payload,
+      context,
+      async (agentId, pending, turnId) => {
+        await orchestrator.completePendingRefine(context.paseo, agentId, pending, turnId);
+      },
+      async (agentId, status, snapshot) => {
+        await orchestrator.maybeAutoHandoff(context.paseo, agentId, status, snapshot);
+      },
+    );
   });
 
   const removeArchiveAfterHook = server.addHook("agent.archive.after", async (payload) => {

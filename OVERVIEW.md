@@ -14,10 +14,12 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
 
 - **Cross-Agent Launch Context Injection**: Automatically queries open workspace todos, canonical baseline decisions (`slot:<project>:master`), global user preferences, recent pitfall records, and recent updates when opening an agent session (`Claude Code`, `Codex`, `Antigravity`).
 - **Workspace & Store Routing**: Maps folders cleanly to writable stores (`work`, `personal`, `global`, `default`, or custom lowercase stores defined in your local project registry JSON) so unrelated projects remain isolated.
-- **Zero-Token Context Guard**: Monitors session context utilization, turn count, compaction count, and cumulative token thresholds locally without sending transcripts to external models.
-- **Two-Mode Relay Handoff**:
-  - **Fast Extract (0 Token)**: Parses local session logs, summarizes completed milestones, active decisions, and open next steps, redacts secret patterns, stores a structured handoff record, and launches a clean relay session.
-  - **Clean Relay**: Generates a guided relay instruction for the running session so the agent records final state before starting a fresh window.
+- **Zero-Token Context Guard**: Monitors session context utilization, turn count, compaction count, cumulative token thresholds, and escalated critical tiers (default `[80, 88, 93]%`) locally without sending transcripts to external models.
+- **Two-Mode Relay Handoff & Smart Start Modes**:
+  - **Fast Extract (0 Token)**: Parses local session logs, summarizes completed milestones, active decisions, and open next steps, redacts secret patterns, attaches read-only Git branch/worktree context, stores a structured handoff record, and launches a clean relay session.
+  - **Clean Relay**: Generates a guided relay instruction for the running session so the agent records final state before starting a fresh window, validated by a summary quality gate with timeline anchor fallback.
+  - **Standby vs Continue & Chain Anchoring**: Automatically detects trailing user decisions (switching new tabs to compact `standby` receipt cards with verbatim options and no tool calls), preserves chain-level goals and deduplicated constraints across multi-hop relays, tracks the latest relay chain tip, falls back to provider defaults if a pinned model fails validation, and defers archiving a still-running source session until its turn settles.
+  - **Optional Auto-Relay**: Off by default (`handoffAutoMode: "ask"`). When opted in, runs zero-token Fast Extract on idle completed turns with minimum relay step spacing, consecutive auto-relay cap (`12`, reset on standby or manual handoff), and soft-threshold empty-tab suppression.
 - **Memory Studio Web Console**: Serves a self-hosted visual workspace console (Mindmap Hub, Project Context Preview & Todo Management, Global Preferences & Structured Pitfalls, Consolidation Cleanup, Path Breaker Tester, and Redacted Audit Log).
 
 ## Privacy & Security Boundaries

@@ -46,6 +46,15 @@ export const memoryStudioSettingsSchema = z.object({
   guardEscalationTokens: z.number().int().min(20000).max(300000).default(100000),
   guardCriticalPct: z.number().int().min(60).max(98).default(80),
   guardCriticalTokens: z.number().int().min(0).max(900000).default(0),
+  guardCriticalTiers: z
+    .array(z.number().int().min(50).max(99))
+    .min(1)
+    .max(5)
+    .default([80, 88, 93]),
+  handoffAutoMode: z.enum(["ask", "auto"]).default("ask"),
+  handoffMaxAutoRelayRounds: z.number().int().min(1).max(30).default(12),
+  handoffMinRelayIntervalSteps: z.number().int().min(1).max(20).default(3),
+  handoffAutoStandbyOnSoftStop: z.boolean().default(false),
   handoffArchiveSourceDefault: z.boolean().default(true),
   handoffNotifyOnCritical: z.boolean().default(true),
   handoffRetentionDays: z.number().int().min(1).max(365).default(30),
@@ -289,6 +298,30 @@ export type GuardLevel = z.infer<typeof GuardLevelSchema>;
 export const HandoffModeSchema = z.enum(["refine", "fast"]);
 export type HandoffMode = z.infer<typeof HandoffModeSchema>;
 
+export const HandoffStartModeSchema = z.enum(["auto", "standby", "continue"]);
+export type HandoffStartMode = z.infer<typeof HandoffStartModeSchema>;
+
+export const ResolvedStartModeSchema = z.enum(["standby", "continue"]);
+export type ResolvedStartMode = z.infer<typeof ResolvedStartModeSchema>;
+
+export const HandoffAutoModeSchema = z.enum(["ask", "auto"]);
+export type HandoffAutoMode = z.infer<typeof HandoffAutoModeSchema>;
+
+export const HandoffChainAnchorSchema = z.object({
+  chainId: z.string(),
+  originRequest: z.string(),
+  pinnedConstraints: z.array(z.string()).default([]),
+  consecutiveAutoRounds: z.number().int().min(0).default(0),
+});
+export type HandoffChainAnchor = z.infer<typeof HandoffChainAnchorSchema>;
+
+export const HandoffTargetRefSchema = z.object({
+  agentId: z.string(),
+  title: z.string(),
+  relayRound: z.number().int().min(1),
+});
+export type HandoffTargetRef = z.infer<typeof HandoffTargetRefSchema>;
+
 export const HandoffLinkInfoSchema = z.object({
   toAgentId: z.string(),
   toTitle: z.string(),
@@ -297,6 +330,8 @@ export const HandoffLinkInfoSchema = z.object({
   memoryHash: z.string().nullable(),
   archivePath: z.string().nullable(),
   handedOffAt: z.string(),
+  startMode: ResolvedStartModeSchema.optional(),
+  chainId: z.string().optional(),
 });
 export type HandoffLinkInfo = z.infer<typeof HandoffLinkInfoSchema>;
 
@@ -308,6 +343,9 @@ export const PendingHandoffSchema = z.object({
   archiveSource: z.boolean(),
   relayRound: z.number().int().min(1),
   startedAt: z.string(),
+  startMode: HandoffStartModeSchema.optional(),
+  autoTriggered: z.boolean().optional(),
+  resetChain: z.boolean().optional(),
 });
 export type PendingHandoff = z.infer<typeof PendingHandoffSchema>;
 
@@ -339,6 +377,10 @@ export const AgentGuardStatusSchema = z.object({
   pendingHandoff: PendingHandoffSchema.nullable(),
   handedOff: HandoffLinkInfoSchema.nullable(),
   lastError: z.string().nullable(),
+  criticalTier: z.number().int().nullable().optional(),
+  pendingArchive: z.boolean().optional(),
+  chainAnchor: HandoffChainAnchorSchema.nullable().optional(),
+  latestTarget: HandoffTargetRefSchema.nullable().optional(),
 });
 export type AgentGuardStatus = z.infer<typeof AgentGuardStatusSchema>;
 
@@ -395,6 +437,9 @@ export const handoffOptionsRpc = defineRpc({
     suggestedSlot: z.string(),
     archiveSourceDefault: z.boolean(),
     providers: z.array(HandoffProviderOptionSchema),
+    suggestedStartMode: ResolvedStartModeSchema.optional(),
+    pendingDecisionReason: z.string().nullable().optional(),
+    chainAnchor: HandoffChainAnchorSchema.nullable().optional(),
   }),
 });
 
@@ -409,6 +454,8 @@ export const handoffExecuteRpc = defineRpc({
     store: WritableStoreSchema.optional(),
     archiveSource: z.boolean().optional(),
     force: z.boolean().optional(),
+    startMode: HandoffStartModeSchema.optional(),
+    resetChain: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -420,6 +467,9 @@ export const handoffExecuteRpc = defineRpc({
     archivePath: z.string().nullable(),
     sourceArchived: z.boolean(),
     message: z.string(),
+    resolvedStartMode: ResolvedStartModeSchema.optional(),
+    archiveDeferred: z.boolean().optional(),
+    modelFallbackUsed: z.boolean().optional(),
   }),
 });
 
@@ -437,5 +487,6 @@ export const HandoffTimelineDataSchema = z.object({
   memoryHash: z.string().nullable(),
   archivePath: z.string().nullable(),
   at: z.string(),
+  startMode: ResolvedStartModeSchema.optional(),
 });
 export type HandoffTimelineData = z.infer<typeof HandoffTimelineDataSchema>;

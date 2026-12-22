@@ -4,11 +4,17 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import type {
   AgentGuardStatus,
+  HandoffChainAnchor,
   HandoffLinkInfo,
+  HandoffTargetRef,
   MemoryStudioSettingsValues,
   PendingHandoff,
   UsageMetricsSnapshot,
 } from "../shared/contracts.js";
+import {
+  normalizeCriticalTiers,
+  resolveCrossedCriticalTier,
+} from "../shared/handoff-intelligence.js";
 import { t, type StudioLocale } from "../shared/i18n.js";
 import { probeAgentUsage, resolvePluginDataDir } from "./usage-probe.js";
 
@@ -25,13 +31,17 @@ export interface StoredAgentGuardRecord {
   baselineContextPct: number | null;
   baselineContextTokens: number | null;
   baselineCompactions: number | null;
+  baselineCriticalTier?: number | null;
   notifiedCritical: boolean;
+  lastNotifiedCriticalTier?: number | null;
   lastMetrics: UsageMetricsSnapshot | null;
   seenCompactionSeqs: number[];
   lastUserSeq: number;
   pendingHandoff: PendingHandoff | null;
   handedOff: HandoffLinkInfo | null;
   handoffFrom: HandoffLineageLink | null;
+  chainAnchor?: HandoffChainAnchor | null;
+  pendingArchive?: boolean;
   updatedAt: string;
 }
 
@@ -56,13 +66,17 @@ function emptyRecord(agentId: string): StoredAgentGuardRecord {
     baselineContextPct: null,
     baselineContextTokens: null,
     baselineCompactions: null,
+    baselineCriticalTier: null,
     notifiedCritical: false,
+    lastNotifiedCriticalTier: null,
     lastMetrics: null,
     seenCompactionSeqs: [],
     lastUserSeq: 0,
     pendingHandoff: null,
     handedOff: null,
     handoffFrom: null,
+    chainAnchor: null,
+    pendingArchive: false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -76,6 +90,7 @@ export function evaluateGuardStatus(input: {
   record: StoredAgentGuardRecord | null;
   settings: MemoryStudioSettingsValues;
   lastError?: string | null;
+  latestTarget?: HandoffTargetRef | null;
 }): AgentGuardStatus {
   const { agentId, metrics, record, settings } = input;
   const locale: StudioLocale = settings.locale ?? "en";
@@ -93,6 +108,14 @@ export function evaluateGuardStatus(input: {
       pendingHandoff: null,
       handedOff: record.handedOff,
       lastError: input.lastError ?? null,
+      criticalTier: null,
+      pendingArchive: Boolean(record.pendingArchive),
+      chainAnchor: record.chainAnchor ?? null,
+      latestTarget: input.latestTarget ?? {
+        agentId: record.handedOff.toAgentId,
+        title: record.handedOff.toTitle,
+        relayRound: record.handedOff.relayRound,
+      },
     };
   }
 
@@ -109,6 +132,10 @@ export function evaluateGuardStatus(input: {
       pendingHandoff: record?.pendingHandoff ?? null,
       handedOff: null,
       lastError: input.lastError ?? null,
+      criticalTier: null,
+      pendingArchive: Boolean(record?.pendingArchive),
+      chainAnchor: record?.chainAnchor ?? null,
+      latestTarget: input.latestTarget ?? null,
     };
   }
 
@@ -171,8 +198,16 @@ export function evaluateGuardStatus(input: {
     );
   }
 
+  const criticalTiers = normalizeCriticalTiers(
+    settings.guardCriticalTiers,
+    settings.guardCriticalPct,
+  );
+  const crossedTier =
+    metrics.contextTokens > 0
+      ? resolveCrossedCriticalTier(metrics.contextPct, criticalTiers)
+      : null;
   const isCritical =
-    (metrics.contextTokens > 0 && metrics.contextPct >= settings.guardCriticalPct) ||
+    crossedTier !== null ||
     (settings.guardCriticalTokens > 0 && metrics.contextTokens >= settings.guardCriticalTokens);
   const level: AgentGuardStatus["level"] = isCritical
     ? "critical"
@@ -187,6 +222,7 @@ export function evaluateGuardStatus(input: {
       const basePct = record?.baselineContextPct;
       const baseTok = record?.baselineContextTokens;
       const baseComp = record?.baselineCompactions;
+      const baseTier = record?.baselineCriticalTier ?? null;
       const escalatedByPct =
         basePct !== null &&
         basePct !== undefined &&
@@ -203,9 +239,12 @@ export function evaluateGuardStatus(input: {
           baseTok !== undefined &&
           baseTok >= settings.guardCriticalTokens);
       const crossedCritical = isCritical && !wasCriticalBefore;
+      const crossedHigherTier =
+        crossedTier !== null && (baseTier === null || crossedTier > baseTier);
       const newCompaction =
         baseComp !== null && baseComp !== undefined && metrics.compactionCount > baseComp;
-      shouldPrompt = escalatedByPct || escalatedByTok || crossedCritical || newCompaction;
+      shouldPrompt =
+        escalatedByPct || escalatedByTok || crossedCritical || crossedHigherTier || newCompaction;
     } else {
       shouldPrompt = true;
     }
@@ -223,6 +262,10 @@ export function evaluateGuardStatus(input: {
     pendingHandoff: record?.pendingHandoff ?? null,
     handedOff: null,
     lastError: input.lastError ?? null,
+    criticalTier: crossedTier,
+    pendingArchive: Boolean(record?.pendingArchive),
+    chainAnchor: record?.chainAnchor ?? null,
+    latestTarget: input.latestTarget ?? null,
   };
 }
 
@@ -297,6 +340,39 @@ export class ContextGuardService {
 
   public getLockedInfo(agentId: string): HandoffLinkInfo | null {
     return this.state.records[agentId]?.handedOff ?? null;
+  }
+
+  public getChainAnchor(agentId: string): HandoffChainAnchor | null {
+    return this.state.records[agentId]?.chainAnchor ?? null;
+  }
+
+  /**
+   * Walks outgoing handedOff pointers with cycle detection to locate the newest
+   * tip session in a multi-hop relay chain.
+   */
+  public resolveLatestHandoffTarget(agentId: string): HandoffTargetRef | null {
+    const start = this.state.records[agentId]?.handedOff;
+    if (!start) return null;
+
+    const visited = new Set<string>([agentId]);
+    let currentLink: HandoffLinkInfo = start;
+    for (let depth = 0; depth < 32; depth += 1) {
+      if (visited.has(currentLink.toAgentId)) {
+        break;
+      }
+      visited.add(currentLink.toAgentId);
+      const next = this.state.records[currentLink.toAgentId]?.handedOff;
+      if (!next || visited.has(next.toAgentId)) {
+        break;
+      }
+      currentLink = next;
+    }
+
+    return {
+      agentId: currentLink.toAgentId,
+      title: currentLink.toTitle,
+      relayRound: currentLink.relayRound,
+    };
   }
 
   public findIncomingLineage(agentId: string): {
@@ -387,6 +463,7 @@ export class ContextGuardService {
       record: rec,
       settings,
       lastError: options.lastError ?? null,
+      latestTarget: this.resolveLatestHandoffTarget(agentId),
     });
   }
 
@@ -423,6 +500,25 @@ export class ContextGuardService {
       record: rec,
       settings,
       lastError,
+      latestTarget: this.resolveLatestHandoffTarget(agentId),
+    });
+    this.emit(status);
+    return status;
+  }
+
+  public async setPendingArchive(agentId: string, pending: boolean): Promise<AgentGuardStatus> {
+    const settings = await this.getSettings();
+    const rec = { ...(this.state.records[agentId] ?? emptyRecord(agentId)) };
+    rec.pendingArchive = pending;
+    rec.updatedAt = new Date().toISOString();
+    this.state.records[agentId] = rec;
+    this.saveState(settings.handoffRetentionDays);
+    const status = evaluateGuardStatus({
+      agentId,
+      metrics: rec.lastMetrics,
+      record: rec,
+      settings,
+      latestTarget: this.resolveLatestHandoffTarget(agentId),
     });
     this.emit(status);
     return status;
@@ -433,11 +529,15 @@ export class ContextGuardService {
     link: HandoffLinkInfo;
     newAgentId: string;
     sourceTitle: string;
+    chainAnchor?: HandoffChainAnchor | null;
   }): Promise<AgentGuardStatus> {
     const settings = await this.getSettings();
     const srcRec = { ...(this.state.records[input.sourceAgentId] ?? emptyRecord(input.sourceAgentId)) };
     srcRec.pendingHandoff = null;
     srcRec.handedOff = input.link;
+    if (input.chainAnchor !== undefined) {
+      srcRec.chainAnchor = input.chainAnchor;
+    }
     srcRec.updatedAt = new Date().toISOString();
     this.state.records[input.sourceAgentId] = srcRec;
 
@@ -447,6 +547,9 @@ export class ContextGuardService {
       fromTitle: input.sourceTitle,
       relayRound: input.link.relayRound,
     };
+    if (input.chainAnchor !== undefined) {
+      dstRec.chainAnchor = input.chainAnchor;
+    }
     dstRec.updatedAt = new Date().toISOString();
     this.state.records[input.newAgentId] = dstRec;
 
@@ -456,6 +559,7 @@ export class ContextGuardService {
       metrics: srcRec.lastMetrics,
       record: srcRec,
       settings,
+      latestTarget: this.resolveLatestHandoffTarget(input.sourceAgentId),
     });
     this.emit(status);
     return status;
@@ -473,11 +577,19 @@ export class ContextGuardService {
 
     if (action === "snooze") {
       const delta = snoozeTurns ?? settings.guardCooldownTurns;
+      const tiers = normalizeCriticalTiers(
+        settings.guardCriticalTiers,
+        settings.guardCriticalPct,
+      );
       rec.muted = false;
       rec.snoozedUntilTurn = currentTurns + delta;
       rec.baselineContextPct = rec.lastMetrics?.contextPct ?? null;
       rec.baselineContextTokens = rec.lastMetrics?.contextTokens ?? null;
       rec.baselineCompactions = rec.lastMetrics?.compactionCount ?? null;
+      rec.baselineCriticalTier =
+        rec.lastMetrics && rec.lastMetrics.contextTokens > 0
+          ? resolveCrossedCriticalTier(rec.lastMetrics.contextPct, tiers)
+          : null;
     } else if (action === "mute") {
       rec.muted = true;
     } else if (action === "unmute") {
@@ -486,10 +598,12 @@ export class ContextGuardService {
       rec.baselineContextPct = null;
       rec.baselineContextTokens = null;
       rec.baselineCompactions = null;
+      rec.baselineCriticalTier = null;
     } else if (action === "cancel_pending") {
       rec.pendingHandoff = null;
     } else if (action === "unlock") {
       rec.handedOff = null;
+      rec.pendingArchive = false;
       try {
         await paseo.agents.ref(agentId).setMetadata({ "memoryStudio.handedOff": null });
       } catch {
@@ -506,6 +620,7 @@ export class ContextGuardService {
       metrics: rec.lastMetrics,
       record: rec,
       settings,
+      latestTarget: this.resolveLatestHandoffTarget(agentId),
     });
     this.emit(status);
     return status;
@@ -518,6 +633,11 @@ export class ContextGuardService {
       agentId: string,
       pending: PendingHandoff,
       turnId: string | null,
+    ) => Promise<void>,
+    onAutoHandoffCandidate?: (
+      agentId: string,
+      status: AgentGuardStatus,
+      snapshot: PaseoAgent,
     ) => Promise<void>,
   ): Promise<void> {
     const { agent, outcome, turnId } = payload;
@@ -540,6 +660,17 @@ export class ContextGuardService {
           ),
         );
       }
+      return;
+    }
+
+    // Complete deferred source archiving safely after the running turn settles.
+    if (rec?.pendingArchive && rec.handedOff) {
+      try {
+        await context.paseo.agents.ref(agent.id).archive();
+      } catch {
+        // non-fatal if user already archived or closed the agent
+      }
+      await this.setPendingArchive(agent.id, false);
       return;
     }
 
@@ -576,19 +707,28 @@ export class ContextGuardService {
       metrics: probed.metrics,
       record: nextRec,
       settings,
+      latestTarget: this.resolveLatestHandoffTarget(agent.id),
     });
 
+    const crossedTier = status.criticalTier ?? null;
+    const prevNotifiedTier = nextRec.lastNotifiedCriticalTier ?? null;
+    const enteredHigherTier =
+      crossedTier !== null && (prevNotifiedTier === null || crossedTier > prevNotifiedTier);
     const shouldNotify =
       settings.handoffNotifyOnCritical &&
       status.shouldPrompt &&
       status.level === "critical" &&
-      !nextRec.notifiedCritical &&
+      (enteredHigherTier || (!nextRec.notifiedCritical && crossedTier === null)) &&
       Boolean(this.notifications);
 
     if (shouldNotify) {
       nextRec.notifiedCritical = true;
+      if (crossedTier !== null) {
+        nextRec.lastNotifiedCriticalTier = crossedTier;
+      }
     } else if (status.level !== "critical") {
       nextRec.notifiedCritical = false;
+      nextRec.lastNotifiedCriticalTier = null;
     }
     this.state.records[agent.id] = nextRec;
     this.saveState(settings.handoffRetentionDays);
@@ -596,23 +736,56 @@ export class ContextGuardService {
 
     if (shouldNotify && this.notifications) {
       try {
+        const tierSuffix = crossedTier !== null ? ` (${crossedTier}% tier)` : "";
         await this.notifications.send({
           title: t(
             locale,
-            `Context threshold reached · ${probed.snapshot.title || "Current session"}`,
-            `上下文已达危险线 · ${probed.snapshot.title || "当前会话"}`,
+            `Context threshold reached${tierSuffix} · ${probed.snapshot.title || "Current session"}`,
+            `上下文已达危险线${crossedTier !== null ? `（${crossedTier}% 档）` : ""} · ${probed.snapshot.title || "当前会话"}`,
           ),
           body: t(
             locale,
             `${status.reasons.slice(0, 2).join("; ")}. Consider handing off to a clean relay session.`,
             `${status.reasons.slice(0, 2).join("；")}。建议立即做阶段交接开新窗。`,
           ),
-          key: "context-critical",
+          key: `context-critical-${crossedTier ?? "base"}`,
           open: { type: "agent", agentId: agent.id },
         });
       } catch {
         // notification failure is non-fatal
       }
+    }
+
+    if (
+      settings.handoffAutoMode === "auto" &&
+      onAutoHandoffCandidate &&
+      status.shouldPrompt &&
+      !nextRec.handedOff &&
+      !nextRec.pendingHandoff
+    ) {
+      const isRelayedSession = Boolean(
+        nextRec.handoffFrom || (nextRec.chainAnchor?.consecutiveAutoRounds ?? 0) > 0,
+      );
+      if (isRelayedSession && probed.metrics.turnCount < settings.handoffMinRelayIntervalSteps) {
+        return;
+      }
+      const autoRounds = nextRec.chainAnchor?.consecutiveAutoRounds ?? 0;
+      if (autoRounds >= settings.handoffMaxAutoRelayRounds) {
+        const cappedStatus: AgentGuardStatus = {
+          ...status,
+          reasons: [
+            ...status.reasons,
+            t(
+              locale,
+              `Auto-relay cap reached (${autoRounds}/${settings.handoffMaxAutoRelayRounds}); manual confirmation required`,
+              `已达连续自动接力上限（${autoRounds}/${settings.handoffMaxAutoRelayRounds}），请人工确认`,
+            ),
+          ],
+        };
+        this.emit(cappedStatus);
+        return;
+      }
+      await onAutoHandoffCandidate(agent.id, status, probed.snapshot);
     }
   }
 

@@ -187,6 +187,24 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
     { label: "50M tokens", value: "50000000" },
   ];
 
+  const handoffAutoModeOptions = [
+    { label: t(locale, "Prompt only (Default)", "仅弹窗提醒（默认）"), value: "ask" },
+    { label: t(locale, "Auto-relay on idle (0-token Fast Extract)", "空闲时自动零额度接力"), value: "auto" },
+  ];
+
+  const criticalTierOptions = [
+    { label: t(locale, "80 / 88 / 93% (Default)", "80 / 88 / 93%（默认阶梯）"), value: "80,88,93" },
+    { label: "75 / 85 / 92%", value: "75,85,92" },
+    { label: "85 / 92%", value: "85,92" },
+  ];
+
+  const maxAutoRoundsOptions = [
+    { label: "5", value: "5" },
+    { label: "8", value: "8" },
+    { label: t(locale, "12 (Default)", "12（默认推荐）"), value: "12" },
+    { label: "20", value: "20" },
+  ];
+
   const guardTurnOptions = [
     { label: t(locale, "Off (0)", "关闭轮次触发 (0)"), value: "0" },
     { label: t(locale, "25 turns", "25 轮"), value: "25" },
@@ -464,6 +482,65 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={saving || !values.handoffGuardEnabled}
             onValueChange={(handoffNotifyOnCritical) =>
               void patchValues({ handoffNotifyOnCritical })
+            }
+          />
+          <SettingsSelect
+            label={t(locale, "Critical Escalation Tiers", "阶梯危险线档位")}
+            hint={t(
+              locale,
+              "Each newly crossed tier breaks snooze cooldown and sends a fresh critical alert.",
+              "每跨越更高一档危险线会自动打破暂缓冷却并再次发送提醒。",
+            )}
+            value={(values.guardCriticalTiers ?? [80, 88, 93]).join(",")}
+            options={criticalTierOptions}
+            disabled={saving || !values.handoffGuardEnabled}
+            onValueChange={(v) => {
+              const tiers = v
+                .split(",")
+                .map((s) => Number(s.trim()))
+                .filter((n) => Number.isFinite(n) && n >= 50 && n <= 99);
+              if (tiers.length > 0) {
+                void patchValues({ guardCriticalTiers: tiers, guardCriticalPct: tiers[0] });
+              }
+            }}
+          />
+          <SettingsSelect
+            label={t(locale, "Auto-Relay Mode", "自动接力模式")}
+            hint={t(
+              locale,
+              "Default is prompt-only. Auto mode runs zero-token Fast Extract after an idle completed turn.",
+              "默认为仅弹窗提醒。开启自动模式后，在空闲完成回合时自动执行零额度 Fast Extract 接力。",
+            )}
+            value={values.handoffAutoMode}
+            options={handoffAutoModeOptions}
+            disabled={saving || !values.handoffGuardEnabled}
+            onValueChange={(v) =>
+              void patchValues({ handoffAutoMode: v === "auto" ? "auto" : "ask" })
+            }
+          />
+          <SettingsSelect
+            label={t(locale, "Max Consecutive Auto-Relay Rounds", "连续自动接力轮数上限")}
+            hint={t(
+              locale,
+              "Counts automatic continue relays only; standby and manual handoffs reset this counter to 0.",
+              "仅统计连续自动 continue 接力；standby 待命或人工交接会自动归零。",
+            )}
+            value={String(values.handoffMaxAutoRelayRounds)}
+            options={maxAutoRoundsOptions}
+            disabled={saving || !values.handoffGuardEnabled || values.handoffAutoMode !== "auto"}
+            onValueChange={(v) => void patchValues({ handoffMaxAutoRelayRounds: Number(v) })}
+          />
+          <SettingsSwitch
+            label={t(locale, "Auto-open standby tab on soft threshold", "软阈值待命收口时自动开空窗")}
+            hint={t(
+              locale,
+              "Disabled by default so soft alerts waiting on your confirmation do not spawn empty standby tabs.",
+              "默认关闭：处于软阈值且等待你拍板时跳过自动建窗，跨入危险线或手动交接仍正常创建。",
+            )}
+            value={values.handoffAutoStandbyOnSoftStop}
+            disabled={saving || !values.handoffGuardEnabled || values.handoffAutoMode !== "auto"}
+            onValueChange={(handoffAutoStandbyOnSoftStop) =>
+              void patchValues({ handoffAutoStandbyOnSoftStop })
             }
           />
         </SettingsCard>

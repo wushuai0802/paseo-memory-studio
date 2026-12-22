@@ -98,7 +98,7 @@ export default function App() {
 
   const [authState, setAuthState] = useState<"checking" | "locked" | "authenticated">("checking");
   const [authRequired, setAuthRequired] = useState(false);
-  const [pluginVersion, setPluginVersion] = useState("1.0.1");
+  const [pluginVersion, setPluginVersion] = useState("1.1.0");
   const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);

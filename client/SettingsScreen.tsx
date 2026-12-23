@@ -373,6 +373,21 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(injectOnOpen) => void patchValues({ injectOnOpen })}
           />
           <SettingsSwitch
+            label={t(
+              locale,
+              "Expose native agent tools (defineAgentTool)",
+              "向会话注册原生记忆与交接工具（defineAgentTool）",
+            )}
+            hint={t(
+              locale,
+              "Lets desktop and Orbit mobile sessions search/save memories, read workspace context, and summon handoff action cards on demand; disabled in sensitive paths and read-only when locked.",
+              "让桌面端与手机 Orbit 会话可随时主动检索/保存记忆、读取工作区上下文并呼出带确认按钮的交接操作卡；敏感目录自动禁用、已锁定旧窗自动屏蔽写入。",
+            )}
+            value={values.agentToolsEnabled}
+            disabled={saving}
+            onValueChange={(agentToolsEnabled) => void patchValues({ agentToolsEnabled })}
+          />
+          <SettingsSwitch
             label={t(locale, "Inject into Claude Code", "注入 Claude Code")}
             value={values.injectClaude}
             disabled={saving || !values.injectOnOpen}

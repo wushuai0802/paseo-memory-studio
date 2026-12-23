@@ -21,7 +21,11 @@ import {
   resolveCrossedCriticalTier,
 } from "../shared/handoff-intelligence.js";
 import { t, type StudioLocale } from "../shared/i18n.js";
-import { buildMobileConsoleHandoffUrl } from "./host-identity.js";
+import {
+  buildAgentDeepLink,
+  buildMobileConsoleHandoffUrl,
+  resolveHostServerId,
+} from "./host-identity.js";
 import { probeAgentUsage, resolvePluginDataDir } from "./usage-probe.js";
 
 export interface HandoffLineageLink {
@@ -1262,6 +1266,267 @@ export class ContextGuardService {
     }
     if (rec.pendingHandoff) {
       await this.setPendingHandoff(agentId, null);
+    }
+  }
+
+  /**
+   * Appends an on-demand guard/handoff action card to the session timeline (for example,
+   * triggered by the memory_studio_guard_status native agent tool on mobile Orbit clients).
+   * Does not mutate cooldown tracking keys and never executes handoffs or archives directly.
+   */
+  public async emitOnDemandActionCard(
+    paseo: PaseoApi,
+    agentId: string,
+    status: AgentGuardStatus,
+  ): Promise<{
+    cardAppended: boolean;
+    data: GuardAlertTimelineData | null;
+    deepLink: string | null;
+  }> {
+    const settings = await this.getSettings();
+    const locale: StudioLocale = settings.locale ?? "en";
+    const consoleUrl = buildMobileConsoleHandoffUrl(
+      this.getWebConsoleBaseUrl?.() ?? null,
+      agentId,
+    );
+    const nowMs = Date.now();
+    const expiresAt = new Date(nowMs + 72 * 3600_000).toISOString();
+    const m = status.metrics;
+    const summary = m
+      ? (() => {
+          const pctLabel =
+            m.contextWindowMaxTokens > 0
+              ? `${m.contextPct.toFixed(1)}%`
+              : t(locale, "n/a", "未知占比");
+          const winLabel =
+            m.contextWindowMaxTokens > 0 ? formatCompactTokens(m.contextWindowMaxTokens) : "?";
+          return t(
+            locale,
+            `Context ${pctLabel} (${formatCompactTokens(m.contextTokens)}/${winLabel}) · Total ${formatCompactTokens(m.cumulativeTokens)} · Compactions ${m.compactionCount} · Turn ${m.turnCount}`,
+            `水位 ${pctLabel}（${formatCompactTokens(m.contextTokens)}/${winLabel}） · 累计 ${formatCompactTokens(m.cumulativeTokens)} · 压缩 ${m.compactionCount} 次 · 第 ${m.turnCount} 轮`,
+          );
+        })()
+      : t(
+          locale,
+          "No usage metrics sampled yet for this session.",
+          "当前会话暂未采集到用量快照。",
+        );
+
+    let alertData: GuardAlertTimelineData;
+    let deepLink: string | null = null;
+
+    if (status.handedOff) {
+      const targetId = status.latestTarget?.agentId ?? status.handedOff.toAgentId;
+      const targetTitle = status.latestTarget?.title ?? status.handedOff.toTitle;
+      const targetRound = status.latestTarget?.relayRound ?? status.handedOff.relayRound;
+      const serverId = await resolveHostServerId(paseo);
+      deepLink = buildAgentDeepLink(serverId, targetId);
+      const openLatestLabel = t(locale, "Open Latest Session", "打开最新接力会话");
+      const actions: TimelineCardAction[] = [];
+      if (deepLink) {
+        actions.push({
+          type: "link",
+          label: openLatestLabel,
+          url: deepLink,
+          style: "primary",
+        });
+      }
+      actions.push({
+        type: "rpc",
+        label: t(locale, "Unlock Session", "解除交接锁定"),
+        method: "guard.action",
+        params: { agentId, action: "unlock" },
+        style: deepLink ? "secondary" : "primary",
+        confirmMessage: t(
+          locale,
+          "Clear the handoff lock on this session so it can accept new edits or be handed off again.",
+          "将解除本会话的交接锁定，恢复正常对话与后续交接能力。",
+        ),
+      });
+
+      alertData = {
+        severity: "info",
+        level: "ok",
+        criticalTier: status.criticalTier ?? null,
+        agentId,
+        title: t(
+          locale,
+          `Session locked · Relayed to Round ${targetRound} (${targetTitle})`,
+          `会话已锁定 · 已接力至第 ${targetRound} 轮（${targetTitle}）`,
+        ),
+        summary,
+        bullets: status.reasons.length > 0 ? status.reasons : undefined,
+        url: deepLink ?? consoleUrl,
+        linkLabel: deepLink
+          ? openLatestLabel
+          : consoleUrl
+            ? t(locale, "Manage in Mobile Console", "在手机控制台查看")
+            : undefined,
+        contextPct: m?.contextPct ?? null,
+        contextTokens: m?.contextTokens ?? null,
+        turnCount: m?.turnCount ?? null,
+        at: new Date(nowMs).toISOString(),
+        expiresAt,
+        onDemand: true,
+        actions,
+      };
+    } else {
+      const severity: GuardAlertTimelineData["severity"] =
+        status.level === "critical" ? "error" : status.level === "warning" ? "warning" : "info";
+      const actions: TimelineCardAction[] =
+        status.level === "critical"
+          ? [
+              {
+                type: "rpc",
+                label: t(locale, "Fast Handoff (0-Token)", "零额度快切开新窗"),
+                method: "handoff.execute",
+                params: { sourceAgentId: agentId, mode: "fast" },
+                style: "primary",
+                confirmMessage: t(
+                  locale,
+                  "Context is near the limit. Extract a fast summary to shared memory and open a new window immediately (zero extra LLM tokens).",
+                  "上下文已接近上限，将立即快速提取摘要写入共享记忆并创建新窗口（零额外模型额度）。",
+                ),
+              },
+              {
+                type: "rpc",
+                label: t(locale, "Refined Relay", "精炼交接开新窗"),
+                method: "handoff.execute",
+                params: { sourceAgentId: agentId, mode: "refine" },
+                style: "secondary",
+                confirmMessage: t(
+                  locale,
+                  "Ask this session to generate a refined handoff summary, then save it and open a new window.",
+                  "将先由当前会话生成精炼交接摘要，完成后自动入库并创建新窗口。",
+                ),
+              },
+              {
+                type: "rpc",
+                label: t(locale, "Snooze", "暂缓"),
+                method: "guard.action",
+                params: { agentId, action: "snooze" },
+                style: "secondary",
+                confirmMessage: t(
+                  locale,
+                  "Snooze context guard alerts for this session for several turns.",
+                  "将暂缓本会话上下文护栏提醒，延后数轮后再评估。",
+                ),
+              },
+            ]
+          : [
+              {
+                type: "rpc",
+                label: t(locale, "Refined Relay", "精炼交接开新窗"),
+                method: "handoff.execute",
+                params: { sourceAgentId: agentId, mode: "refine" },
+                style: "primary",
+                confirmMessage: t(
+                  locale,
+                  "Ask this session to write a refined summary to shared memory and open a new relay window.",
+                  "将让当前会话整理精炼摘要写入共享记忆并自动创建新窗口。",
+                ),
+              },
+              {
+                type: "rpc",
+                label: t(locale, "Fast Handoff (0-Token)", "零额度快切开新窗"),
+                method: "handoff.execute",
+                params: { sourceAgentId: agentId, mode: "fast" },
+                style: "secondary",
+                confirmMessage: t(
+                  locale,
+                  "Extract a fast summary to shared memory and open a new window immediately (zero extra LLM tokens).",
+                  "将立即快速提取摘要写入共享记忆并创建新窗口（零额外模型额度）。",
+                ),
+              },
+              status.muted
+                ? {
+                    type: "rpc",
+                    label: t(locale, "Resume Alerts", "恢复护栏提醒"),
+                    method: "guard.action",
+                    params: { agentId, action: "unmute" },
+                    style: "secondary",
+                    confirmMessage: t(
+                      locale,
+                      "Re-enable context guard alerts for this session.",
+                      "将恢复本会话后续上下文护栏提醒。",
+                    ),
+                  }
+                : {
+                    type: "rpc",
+                    label: t(locale, "Snooze", "暂缓"),
+                    method: "guard.action",
+                    params: { agentId, action: "snooze" },
+                    style: "secondary",
+                    confirmMessage: t(
+                      locale,
+                      "Snooze context guard alerts for this session for several turns.",
+                      "将暂缓本会话上下文护栏提醒，延后数轮后再评估。",
+                    ),
+                  },
+            ];
+
+      const title =
+        status.level === "critical"
+          ? t(
+              locale,
+              `Critical context status${status.criticalTier ? ` (${status.criticalTier}% tier)` : ""}: hand off now`,
+              `上下文已达危险线${status.criticalTier ? `（${status.criticalTier}% 档）` : ""}：建议立即交接开新窗`,
+            )
+          : status.level === "warning"
+            ? t(
+                locale,
+                "Context guard status: consider handing off soon",
+                "上下文护栏状态：建议适时交接开新窗",
+              )
+            : t(
+                locale,
+                "Memory Studio status & quick handoff",
+                "Memory Studio 水位状态与快捷交接",
+              );
+
+      const cardLevel: GuardAlertTimelineData["level"] =
+        status.level === "critical"
+          ? "critical"
+          : status.level === "warning"
+            ? "warning"
+            : "ok";
+      alertData = {
+        severity,
+        level: cardLevel,
+        criticalTier: status.criticalTier ?? null,
+        agentId,
+        title,
+        summary,
+        bullets: status.reasons.length > 0 ? status.reasons : undefined,
+        url: consoleUrl,
+        linkLabel: consoleUrl
+          ? t(
+              locale,
+              "Manage handoff / snooze / mute in Mobile Console",
+              "在手机控制台整理交接 / 暂缓 / 免打扰",
+            )
+          : undefined,
+        contextPct: m?.contextPct ?? null,
+        contextTokens: m?.contextTokens ?? null,
+        turnCount: m?.turnCount ?? null,
+        at: new Date(nowMs).toISOString(),
+        expiresAt,
+        onDemand: true,
+        actions,
+      };
+    }
+
+    try {
+      await paseo.agents.ref(agentId).timeline.append({
+        id: `guard-card-${agentId}-${nowMs}`,
+        type: "plugin",
+        kind: GUARD_ALERT_TIMELINE_KIND,
+        version: GUARD_ALERT_TIMELINE_VERSION,
+        data: alertData as unknown as JsonValue,
+      });
+      return { cardAppended: true, data: alertData, deepLink };
+    } catch {
+      return { cardAppended: false, data: alertData, deepLink };
     }
   }
 }

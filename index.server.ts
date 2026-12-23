@@ -21,6 +21,11 @@ import {
   memoryWebTokenRpc,
 } from "./shared/contracts.js";
 import { buildLockedSystemPrompt } from "./shared/handoff-prompt.js";
+import {
+  createMemoryStudioAgentTools,
+  mergeAgentTools,
+  resolveSessionAgentTools,
+} from "./server/agent-tools.js";
 import { appendAuditEvent } from "./server/audit-log.js";
 import { fetchWorkspaceContext } from "./server/context-builder.js";
 import { ContextGuardService } from "./server/context-guard.js";
@@ -217,22 +222,36 @@ export default function contribute(server: PluginServerContext) {
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
     activeWebConsole.attachPaseoApi(context?.paseo);
-    if (
-      request.background ||
-      request.purpose === "history" ||
-      !request.capabilities.appendSystemPrompt
-    ) {
+    if (request.background || request.purpose === "history") {
       return;
     }
 
     const cfg = await readSettings();
+    const registryPath = cfg.projectRegistryPath || undefined;
+    const { scope } = resolveLiveWorkspaceScope(request.cwd, { filePath: registryPath });
     const locked = guard.getLockedInfo(request.agentId) ?? readLockedMetadata(request.metadata);
-    if (locked) {
-      const latest = guard.resolveLatestHandoffTarget(request.agentId);
-      return {
-        ...request,
-        appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
+
+    const sessionTools = resolveSessionAgentTools({
+      settings: cfg,
+      capabilities: request.capabilities,
+      sensitiveBlocked: scope.sensitiveBlocked,
+      locked: Boolean(locked),
+      createTools: ({ includeWriteTools }) =>
+        createMemoryStudioAgentTools({
+          getSettings: readSettings,
+          guard,
+          registryPath,
+          includeWriteTools,
+        }),
+    });
+
+    const extraSystemPrompts: string[] = [];
+    let envPatch: Record<string, string> | null = null;
+
+    if (request.capabilities.appendSystemPrompt) {
+      if (locked) {
+        const latest = guard.resolveLatestHandoffTarget(request.agentId);
+        extraSystemPrompts.push(
           buildLockedSystemPrompt({
             sourceAgentId: request.agentId,
             toAgentId: locked.toAgentId,
@@ -244,75 +263,65 @@ export default function contribute(server: PluginServerContext) {
             latestRelayRound: latest?.relayRound ?? null,
             locale: cfg.locale,
           }),
-        ],
-      };
+        );
+      } else if (scope.sensitiveBlocked) {
+        appendAuditEvent({
+          source: "paseo-open",
+          action: "blocked-sensitive-path",
+          store: scope.store,
+          projectSlug: scope.projectSlug,
+          status: "blocked",
+          detail: `Skipped injection in sensitive workspace (${scope.sensitiveReason ?? "sensitive"})`,
+        });
+        envPatch = { PASEO_MEMORY_STUDIO: "1" };
+      } else if (cfg.injectOnOpen && isProviderInjectionEnabled(request.provider, cfg)) {
+        try {
+          const provider = await resolveStorageProvider(cfg);
+          const bundle = await fetchWorkspaceContext({
+            provider,
+            cwd: request.cwd,
+            maxInjectChars: cfg.maxInjectChars,
+            timeoutMs: cfg.injectTimeoutMs,
+            limit: 4,
+            registryPath,
+            locale: cfg.locale,
+          });
+
+          if (bundle.systemPromptBlock) {
+            appendAuditEvent({
+              source: "paseo-open",
+              action: "inject",
+              store: bundle.scope.store,
+              projectSlug: bundle.scope.projectSlug,
+              status: "ok",
+              detail: `Injected ${bundle.systemPromptBlock.length} chars (notes ${bundle.openNotes.length}, canonical ${bundle.canonicalItems.length})`,
+            });
+            envPatch = { PASEO_MEMORY_STUDIO: "1" };
+            extraSystemPrompts.push(bundle.systemPromptBlock);
+          }
+        } catch (err) {
+          console.warn(
+            "[memory-studio] agent.open.before inject skipped:",
+            err instanceof Error ? err.message : "unknown",
+          );
+        }
+      }
     }
 
-    const registryPath = cfg.projectRegistryPath || undefined;
-    const { scope } = resolveLiveWorkspaceScope(request.cwd, { filePath: registryPath });
-    if (scope.sensitiveBlocked) {
-      appendAuditEvent({
-        source: "paseo-open",
-        action: "blocked-sensitive-path",
-        store: scope.store,
-        projectSlug: scope.projectSlug,
-        status: "blocked",
-        detail: `Skipped injection in sensitive workspace (${scope.sensitiveReason ?? "sensitive"})`,
-      });
-      return {
-        ...request,
-        env: {
-          ...request.env,
-          PASEO_MEMORY_STUDIO: "1",
-        },
-      };
-    }
-
-    if (!cfg.injectOnOpen || !isProviderInjectionEnabled(request.provider, cfg)) {
+    if (extraSystemPrompts.length === 0 && sessionTools.length === 0 && !envPatch) {
       return;
     }
 
-    try {
-      const provider = await resolveStorageProvider(cfg);
-      const bundle = await fetchWorkspaceContext({
-        provider,
-        cwd: request.cwd,
-        maxInjectChars: cfg.maxInjectChars,
-        timeoutMs: cfg.injectTimeoutMs,
-        limit: 4,
-        registryPath,
-        locale: cfg.locale,
-      });
-
-      if (!bundle.systemPromptBlock) return;
-
-      appendAuditEvent({
-        source: "paseo-open",
-        action: "inject",
-        store: bundle.scope.store,
-        projectSlug: bundle.scope.projectSlug,
-        status: "ok",
-        detail: `Injected ${bundle.systemPromptBlock.length} chars (notes ${bundle.openNotes.length}, canonical ${bundle.canonicalItems.length})`,
-      });
-
-      return {
-        ...request,
-        env: {
-          ...request.env,
-          PASEO_MEMORY_STUDIO: "1",
-        },
-        appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
-          bundle.systemPromptBlock,
-        ],
-      };
-    } catch (err) {
-      console.warn(
-        "[memory-studio] agent.open.before inject skipped:",
-        err instanceof Error ? err.message : "unknown",
-      );
-      return;
-    }
+    return {
+      ...request,
+      ...(envPatch ? { env: { ...request.env, ...envPatch } } : {}),
+      ...(extraSystemPrompts.length > 0
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...extraSystemPrompts] }
+        : {}),
+      ...(sessionTools.length > 0
+        ? { tools: mergeAgentTools(request.tools, sessionTools) }
+        : {}),
+    };
   });
 
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, context) => {

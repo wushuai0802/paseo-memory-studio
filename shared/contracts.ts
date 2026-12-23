@@ -34,6 +34,7 @@ export const memoryStudioSettingsSchema = z.object({
   maxInjectChars: z.number().int().min(400).max(4000).default(1800),
   injectTimeoutMs: z.number().int().min(500).max(8000).default(2500),
   defaultStore: QueryStoreSchema.default("all"),
+  agentToolsEnabled: z.boolean().default(true),
   // Context Guard & Handoff
   handoffGuardEnabled: z.boolean().default(true),
   guardContextPctThreshold: z.number().int().min(20).max(90).default(45),
@@ -538,8 +539,8 @@ export const GUARD_ALERT_TIMELINE_KIND = "guard-alert";
 export const GUARD_ALERT_TIMELINE_VERSION = 1;
 
 export const GuardAlertTimelineDataSchema = z.object({
-  severity: z.enum(["warning", "error"]),
-  level: z.enum(["warning", "critical"]),
+  severity: z.enum(["info", "warning", "error"]),
+  level: z.enum(["ok", "warning", "critical"]),
   criticalTier: z.number().nullable().optional(),
   agentId: z.string(),
   title: z.string(),
@@ -553,5 +554,6 @@ export const GuardAlertTimelineDataSchema = z.object({
   at: z.string(),
   actions: z.array(TimelineCardActionSchema).optional(),
   expiresAt: z.string().optional(),
+  onDemand: z.boolean().optional(),
 });
 export type GuardAlertTimelineData = z.infer<typeof GuardAlertTimelineDataSchema>;

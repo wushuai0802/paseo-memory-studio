@@ -13,6 +13,7 @@ Memory Studio 为 Paseo 提供跨 Agent 持久化共享记忆、开新窗自动�
 ## 核心能力
 
 - **跨 Agent 自动注入**：在打开会话（支持按需开关 `Claude Code`、`Codex`、`Antigravity`）时，自动聚合当前项目的未完成待办、权威基线槽位（`slot:<project>:master`）、全局个人偏好、近期避坑记录与最近更新。
+- **原生 Agent 工具（`defineAgentTool`，`agentToolsEnabled`）**：在 `agent.open.before` 按会话能力注册 4 个标准工具（`memory_studio_search`、`memory_studio_context`、`memory_studio_store`、`memory_studio_guard_status`），让桌面端与手机 Orbit 客户端随时主动检索/保存共享记忆、拉取工作区上下文并呼出带原生二次确认按钮的交接操作卡。高敏目录自动彻底禁用，已锁定旧窗自动屏蔽写入工具，尊重 `disabledTools`，且工具本身绝不越权自动执行交接或归档。
 - **工作区与存储域路由**：将工作目录自动路由至 `work`、`personal`、`global`、`default` 或本地项目注册表中定义的自定义小写存储域，避免不同项目记忆互相污染。
 - **零 Token 上下文护栏**：在本地按上下文占用百分比、总 Token、压缩次数、对话轮次与阶梯危险线（默认 `[80, 88, 93]%`）执行分层提醒，每跨新档打破暂缓冷却，不调用外部模型解析。
 - **双模式接力交接与智能启动**：

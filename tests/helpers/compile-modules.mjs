@@ -10,6 +10,7 @@ export const projectRoot = resolve(__dirname, "../..");
 
 const require = createRequire(join(projectRoot, "package.json"));
 const paseoPluginHref = pathToFileURL(require.resolve("@getpaseo/plugin")).href;
+const paseoPluginServerHref = pathToFileURL(require.resolve("@getpaseo/plugin/server")).href;
 const zodHref = pathToFileURL(require.resolve("zod")).href;
 
 function collectTsFiles(dirPath, out = []) {
@@ -32,6 +33,7 @@ function collectTsFiles(dirPath, out = []) {
 export function compilePluginTestModules() {
   const outRoot = mkdtempSync(join(tmpdir(), "memory-studio-test-"));
   const files = [
+    join(projectRoot, "index.server.ts"),
     ...collectTsFiles(join(projectRoot, "shared")),
     ...collectTsFiles(join(projectRoot, "server")),
   ];
@@ -45,6 +47,7 @@ export function compilePluginTestModules() {
     src = src
       .replace(/(from\s+["']\.[^"']+)\.js(["'])/g, "$1.mjs$2")
       .replace(/(import\s*\(\s*["']\.[^"']+)\.js(["']\s*\))/g, "$1.mjs$2")
+      .replace(/(from\s+["'])@getpaseo\/plugin\/server(["'])/g, `$1${paseoPluginServerHref}$2`)
       .replace(/(from\s+["'])@getpaseo\/plugin(["'])/g, `$1${paseoPluginHref}$2`)
       .replace(/(from\s+["'])zod(["'])/g, `$1${zodHref}$2`);
 

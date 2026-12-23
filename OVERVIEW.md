@@ -13,6 +13,7 @@ Memory Studio supports pluggable storage backends configured in plugin settings:
 ## Core Capabilities
 
 - **Cross-Agent Launch Context Injection**: Automatically queries open workspace todos, canonical baseline decisions (`slot:<project>:master`), global user preferences, recent pitfall records, and recent updates when opening an agent session (`Claude Code`, `Codex`, `Antigravity`).
+- **Native Agent Tools (`defineAgentTool`, `agentToolsEnabled`)**: Registers 4 standard Paseo session tools (`memory_studio_search`, `memory_studio_context`, `memory_studio_store`, `memory_studio_guard_status`) via `agent.open.before` so both desktop and Orbit mobile clients can search/save memories or summon interactive handoff action cards (with user-confirmed native buttons) on demand. Automatically disabled in sensitive paths, switches to read-only (hiding `memory_studio_store`) on locked handed-off sessions, respects `disabledTools`, and never executes handoffs or archives without explicit user confirmation.
 - **Workspace & Store Routing**: Maps folders cleanly to writable stores (`work`, `personal`, `global`, `default`, or custom lowercase stores defined in your local project registry JSON) so unrelated projects remain isolated.
 - **Zero-Token Context Guard**: Monitors session context utilization, turn count, compaction count, cumulative token thresholds, and escalated critical tiers (default `[80, 88, 93]%`) locally without sending transcripts to external models.
 - **Two-Mode Relay Handoff & Smart Start Modes**:

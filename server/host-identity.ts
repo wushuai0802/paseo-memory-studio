@@ -42,7 +42,33 @@ export function buildAgentDeepLink(
 }
 
 /**
- * Builds a mobile-friendly Web Studio handoff URL (never embeds plaintext tokens).
+ * Returns true if the hostname points to loopback or an unspecified address
+ * that cannot be reached from a remote mobile device (e.g. Orbit Android).
+ */
+export function isLoopbackOrUnspecifiedHost(hostname: string): boolean {
+  const cleaned = hostname
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!cleaned) return true;
+  if (cleaned === "localhost" || cleaned.endsWith(".localhost")) return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(cleaned)) return true;
+  if (cleaned === "0.0.0.0") return true;
+  if (cleaned === "::1" || cleaned === "0:0:0:0:0:0:0:1") return true;
+  if (cleaned === "::" || cleaned === "0:0:0:0:0:0:0:0") return true;
+  if (/^::ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0\.0\.0\.0|0:0)$/.test(cleaned)) {
+    return true;
+  }
+  if (/^(?:0+:){5}ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0\.0\.0\.0|0:0)$/.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds a mobile-friendly Web Studio handoff URL (never embeds plaintext tokens
+ * and omits loopback/unspecified hosts that are unreachable from a mobile device).
  */
 export function buildMobileConsoleHandoffUrl(
   baseUrl: string | null | undefined,
@@ -54,6 +80,7 @@ export function buildMobileConsoleHandoffUrl(
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (isLoopbackOrUnspecifiedHost(parsed.hostname)) return null;
     parsed.pathname = "/";
     parsed.search = "";
     parsed.hash = "";

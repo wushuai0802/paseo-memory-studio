@@ -92,7 +92,7 @@ export default function contribute(server: PluginServerContext) {
   let webConsole: MemoryWebConsoleServer | null = null;
   const getWebConsoleBaseUrl = (): string | null => {
     const info = webConsole?.getInfo();
-    return info?.privateNetUrl ?? info?.localUrl ?? null;
+    return info?.privateNetUrl ?? null;
   };
 
   const guard = new ContextGuardService({

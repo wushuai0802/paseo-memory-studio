@@ -275,6 +275,22 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
     assert.equal(url, "http://100.64.0.10:6768/?tab=handoff&agentId=ag-456");
     assert.equal(url.includes("secret"), false);
     assert.equal(url.includes("#token"), false);
+
+    // Reject loopback and unspecified hosts unreachable from mobile devices
+    for (const host of ["127.0.0.1", "127.0.0.2", "localhost", "::1", "0.0.0.0", "::ffff:127.0.0.1"]) {
+      assert.equal(hostIdMod.isLoopbackOrUnspecifiedHost(host), true, `Expected loopback/unspecified: ${host}`);
+    }
+    assert.equal(hostIdMod.isLoopbackOrUnspecifiedHost("100.64.0.10"), false);
+    for (const base of [
+      "http://127.0.0.1:6768/",
+      "http://127.0.0.2:6768/",
+      "http://localhost:6768/",
+      "http://[::1]:6768/",
+      "http://0.0.0.0:6768/",
+      "http://[::ffff:127.0.0.1]:6768/",
+    ]) {
+      assert.equal(hostIdMod.buildMobileConsoleHandoffUrl(base, "ag-456"), null, `Must reject ${base}`);
+    }
   });
 
   it("keeps timeline kinds, schema backward compatibility, and non-duplicating card titles", () => {
@@ -524,6 +540,84 @@ describe("Orbit Android compatibility, card polish & authenticated guard APIs", 
     } finally {
       guard.dispose();
       storageMod.closeLocalStorageProviders();
+    }
+  });
+
+  it("omits loopback console URLs from guard-alert and handoff cards when private-net binding is disabled", async () => {
+    for (const baseUrl of ["http://127.0.0.1:6768/", null]) {
+      hostIdMod.resetHostServerIdCache();
+      const dataDir = mkdtempSync(join(tmpdir(), "ms-orbit-loopback-"));
+      tempDirs.push(dataDir);
+      const settings = makeSettings({
+        locale: "en",
+        handoffGuardEnabled: true,
+        guardContextPctThreshold: 45,
+        guardCooldownTurns: 5,
+        handoffTimelineGuardAlerts: true,
+        handoffAutoMode: "ask",
+      });
+      const guard = new guardMod.ContextGuardService({
+        dataDir,
+        getSettings: async () => settings,
+        getWebConsoleBaseUrl: () => baseUrl,
+      });
+      const orch = new orchMod.HandoffOrchestrator({
+        dataDir,
+        guard,
+        getSettings: async () => settings,
+        getWebConsoleBaseUrl: () => baseUrl,
+      });
+      try {
+        const mock = makeMockPaseo({
+          serverId: "srv_loopback_guard",
+          snapshot: makeAgentSnapshot({
+            id: "ag-lb-1",
+            lastUsage: {
+              inputTokens: 10000,
+              cachedInputTokens: 0,
+              outputTokens: 500,
+              contextWindowUsedTokens: 110000,
+              contextWindowMaxTokens: 200000,
+            },
+          }),
+        });
+        await guard.onTurnAfter(
+          { agent: mock.getSnapshot(), turnId: "t1", outcome: { kind: "completed" } },
+          { paseo: mock.api },
+          async () => {},
+        );
+        const alert = mock.appended[0]?.entry?.data;
+        assert.ok(alert);
+        assert.equal(contractsMod.GuardAlertTimelineDataSchema.safeParse(alert).success, true);
+        assert.equal(alert.url, null);
+        assert.equal(alert.linkLabel, undefined);
+        assertValidCardActions(alert.actions, 3);
+        assert.ok(Number.isFinite(Date.parse(alert.expiresAt)));
+
+        const res = await orch.executeHandoff(mock.api, {
+          sourceAgentId: "ag-lb-1",
+          mode: "fast",
+          title: "Relay #1: No Loopback Link",
+          archiveSource: false,
+        });
+        assert.equal(res.ok, true);
+        const outCard = mock.appended.find((x) => x.entry.data.direction === "outgoing")?.entry.data;
+        const inCard = mock.appended.find((x) => x.entry.data.direction === "incoming")?.entry.data;
+        assert.ok(outCard && inCard);
+        assert.equal(outCard.webUrl, null);
+        assert.equal(inCard.webUrl, null);
+        assertValidCardActions(outCard.actions, 1);
+        assert.equal(outCard.actions[0].type, "link");
+        assert.equal(outCard.actions[0].style, "primary");
+        assert.equal(hostIdMod.isValidPaseoAgentDeepLink(outCard.actions[0].url), true);
+        assertValidCardActions(inCard.actions, 1);
+        assert.equal(inCard.actions[0].type, "link");
+        assert.equal(inCard.actions[0].style, "primary");
+        assert.equal(hostIdMod.isValidPaseoAgentDeepLink(inCard.actions[0].url), true);
+      } finally {
+        guard.dispose();
+        storageMod.closeLocalStorageProviders();
+      }
     }
   });
 

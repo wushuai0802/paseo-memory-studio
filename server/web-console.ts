@@ -57,7 +57,7 @@ import {
 } from "./web-auth.js";
 import { renderWebConsoleHtml } from "./web-ui.js";
 
-const PLUGIN_VERSION = "1.1.0";
+const PLUGIN_VERSION = "1.1.1";
 
 const STATIC_MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

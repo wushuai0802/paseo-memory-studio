@@ -345,7 +345,7 @@ export function evaluateSummaryQuality(
 }
 
 /**
- * Normalizes critical percentage tiers into a sorted unique list within [50, 99],
+ * Normalizes critical percentage tiers into a sorted unique list within [35, 99],
  * always including the configured base critical percentage.
  */
 export function normalizeCriticalTiers(
@@ -354,14 +354,14 @@ export function normalizeCriticalTiers(
 ): number[] {
   const set = new Set<number>();
   if (Number.isFinite(baseCriticalPct)) {
-    const clampedBase = Math.max(50, Math.min(99, Math.round(baseCriticalPct)));
+    const clampedBase = Math.max(35, Math.min(99, Math.round(baseCriticalPct)));
     set.add(clampedBase);
   }
   const source = raw && raw.length > 0 ? raw : DEFAULT_CRITICAL_TIERS;
   for (const val of source) {
     if (!Number.isFinite(val)) continue;
     const rounded = Math.round(val);
-    if (rounded >= 50 && rounded <= 99) {
+    if (rounded >= 35 && rounded <= 99) {
       set.add(rounded);
     }
   }

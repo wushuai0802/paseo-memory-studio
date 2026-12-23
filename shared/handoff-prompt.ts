@@ -371,7 +371,9 @@ export function buildNewAgentBootstrapPrompt(input: {
       );
     }
     if (input.archivePath) {
-      lines.push(`- **本地交接归档**: \`${input.archivePath}\``);
+      lines.push(
+        `- **本地交接归档**: \`${input.archivePath}\`（归档正文已完整内联于下方，非查阅更早轮次原文请勿重复读取该文件）`,
+      );
     }
     if (cleanRoleCharter) {
       lines.push("", "## 固定身份与代理宪章（跨轮永久生效）", "", cleanRoleCharter);
@@ -439,7 +441,9 @@ export function buildNewAgentBootstrapPrompt(input: {
     );
   }
   if (input.archivePath) {
-    lines.push(`- **Local Archive**: \`${input.archivePath}\``);
+    lines.push(
+      `- **Local Archive**: \`${input.archivePath}\` (full archive body is already inlined below; do not re-read this file unless checking earlier rounds)`,
+    );
   }
   if (cleanRoleCharter) {
     lines.push("", "## Fixed Identity & Role Charter (Persistent Across Relays)", "", cleanRoleCharter);

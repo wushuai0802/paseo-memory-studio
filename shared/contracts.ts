@@ -45,10 +45,10 @@ export const memoryStudioSettingsSchema = z.object({
   guardCooldownTurns: z.number().int().min(3).max(50).default(10),
   guardEscalationPct: z.number().int().min(5).max(50).default(15),
   guardEscalationTokens: z.number().int().min(20000).max(300000).default(100000),
-  guardCriticalPct: z.number().int().min(60).max(98).default(80),
+  guardCriticalPct: z.number().int().min(35).max(98).default(80),
   guardCriticalTokens: z.number().int().min(0).max(900000).default(0),
   guardCriticalTiers: z
-    .array(z.number().int().min(50).max(99))
+    .array(z.number().int().min(35).max(99))
     .min(1)
     .max(5)
     .default([80, 88, 93]),

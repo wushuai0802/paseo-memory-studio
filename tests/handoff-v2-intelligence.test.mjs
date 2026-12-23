@@ -11,6 +11,7 @@ after(() => {
 });
 
 const { makeDefaultSettings } = await compiled.importModule("server/handlers.ts");
+const { memoryStudioSettingsSchema } = await compiled.importModule("shared/contracts.ts");
 const { ContextGuardService, evaluateGuardStatus } = await compiled.importModule("server/context-guard.ts");
 const {
   HandoffOrchestrator,
@@ -782,5 +783,46 @@ describe("Handoff v2 intelligence, escalation, chain anchoring, and safe archivi
       closeLocalStorageProviders();
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("supports 35% critical tier floor, preserves defaults, and adds anti-reread archive hint (v2.4.5)", () => {
+    const defaults = memoryStudioSettingsSchema.parse({});
+    assert.equal(defaults.guardCriticalPct, 80);
+    assert.deepEqual(defaults.guardCriticalTiers, [80, 88, 93]);
+
+    const sweetSpot = memoryStudioSettingsSchema.parse({
+      guardCriticalPct: 55,
+      guardCriticalTiers: [55, 70, 85],
+    });
+    assert.equal(sweetSpot.guardCriticalPct, 55);
+    assert.deepEqual(sweetSpot.guardCriticalTiers, [55, 70, 85]);
+
+    assert.equal(memoryStudioSettingsSchema.safeParse({ guardCriticalPct: 30 }).success, false);
+    assert.deepEqual(normalizeCriticalTiers([35, 55, 70], 35), [35, 55, 70]);
+    assert.deepEqual(normalizeCriticalTiers([20, 50], 20), [35, 50]);
+
+    const zhPrompt = buildNewAgentBootstrapPrompt({
+      title: "Relay #1: Demo",
+      relayRound: 1,
+      sourceAgentId: "src-1",
+      mode: "fast",
+      startMode: "continue",
+      summaryMarkdown: "## 1. 目标\n已内联正文",
+      archivePath: "/tmp/archive-demo.md",
+      locale: "zh-CN",
+    });
+    assert.match(zhPrompt, /请勿重复读取该文件/);
+
+    const enPrompt = buildNewAgentBootstrapPrompt({
+      title: "Relay #1: Demo",
+      relayRound: 1,
+      sourceAgentId: "src-1",
+      mode: "fast",
+      startMode: "continue",
+      summaryMarkdown: "## 1. Goal\nInlined body",
+      archivePath: "/tmp/archive-demo.md",
+      locale: "en",
+    });
+    assert.match(enPrompt, /do not re-read this file/i);
   });
 });

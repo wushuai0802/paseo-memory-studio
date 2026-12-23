@@ -204,6 +204,14 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
     { label: t(locale, "80 / 88 / 93% (Default)", "80 / 88 / 93%（默认阶梯）"), value: "80,88,93" },
     { label: "75 / 85 / 92%", value: "75,85,92" },
     { label: "85 / 92%", value: "85,92" },
+    {
+      label: t(
+        locale,
+        "55 / 70 / 85% (Early / 1M-window sweet spot)",
+        "55 / 70 / 85%（早切换 / 1M 大窗甜点）",
+      ),
+      value: "55,70,85",
+    },
   ];
 
   const maxAutoRoundsOptions = [
@@ -555,7 +563,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
               const tiers = v
                 .split(",")
                 .map((s) => Number(s.trim()))
-                .filter((n) => Number.isFinite(n) && n >= 50 && n <= 99);
+                .filter((n) => Number.isFinite(n) && n >= 35 && n <= 99);
               if (tiers.length > 0) {
                 void patchValues({ guardCriticalTiers: tiers, guardCriticalPct: tiers[0] });
               }

@@ -14,6 +14,13 @@ import {
   type MemoryStore,
   type WritableStore,
 } from "../shared/workspace-map.js";
+import {
+  composeQuotaRadarContent,
+  parseIsoTimestampMs,
+  parseQuotaRadarExpiresMs,
+  QUOTA_RADAR_SLOT,
+  QUOTA_RADAR_TAG,
+} from "../shared/quota-radar.js";
 import { appendAuditEvent, readAuditEvents } from "./audit-log.js";
 import {
   createTriageDraft,
@@ -38,6 +45,11 @@ import {
   type ThoughtIntent,
 } from "./insights-engine.js";
 import {
+  archiveSupersededQuotaRadar,
+  buildQuotaRadarSnapshot,
+  cleanupExpiredQuotaRadar,
+} from "./quota-radar-service.js";
+import {
   deleteProjectRegistryEntry,
   getLiveProjectRegistry,
   resolveLiveWorkspaceScope,
@@ -57,7 +69,7 @@ import {
 } from "./web-auth.js";
 import { renderWebConsoleHtml } from "./web-ui.js";
 
-const PLUGIN_VERSION = "1.2.1";
+const PLUGIN_VERSION = "1.3.0";
 
 const STATIC_MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -1254,6 +1266,143 @@ export class MemoryWebConsoleServer {
           locale: settings.locale,
           botsEnabled: settings.enableBotsIntegration,
           pluginVersion: PLUGIN_VERSION,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/radar") {
+        const langParam = url.searchParams.get("lang");
+        const locale: StudioLocale = normalizeLocale(langParam ?? settings.locale);
+        const snapshot = await buildQuotaRadarSnapshot(provider, {
+          locale,
+          timeoutMs: Math.max(settings.injectTimeoutMs, 4500),
+          usageSourceEnabled: settings.enableQuotaRadarUsageSource,
+        });
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/radar") {
+        const body = await readJsonBody(req);
+        const locale: StudioLocale = normalizeLocale(
+          (typeof body.locale === "string" ? body.locale : undefined) ?? settings.locale,
+        );
+        const nowMs = Date.now();
+        let expiresMs: number | null = null;
+        if (typeof body.expiresAtIso === "string" && body.expiresAtIso.trim()) {
+          expiresMs = parseIsoTimestampMs(body.expiresAtIso.trim());
+          if (expiresMs === null) {
+            sendJson(res, 400, { error: "Invalid expiresAtIso timestamp" });
+            return;
+          }
+        } else {
+          const ttlRaw = body.ttlHours === undefined ? 48 : Number(body.ttlHours);
+          if (!Number.isFinite(ttlRaw) || ttlRaw < 1 || ttlRaw > 720) {
+            sendJson(res, 400, { error: "ttlHours must be a number between 1 and 720" });
+            return;
+          }
+          expiresMs = nowMs + Math.round(ttlRaw * 3_600_000);
+        }
+        if (expiresMs <= nowMs) {
+          sendJson(res, 400, { error: "Expiration timestamp must be in the future" });
+          return;
+        }
+
+        const rawEntries = Array.isArray(body.entries)
+          ? (body.entries as Array<{ provider?: unknown; confidence?: unknown; summary?: unknown }>)
+              .filter((r) => r && typeof r === "object")
+              .map((r) => ({
+                provider: typeof r.provider === "string" ? r.provider : "",
+                confidence: typeof r.confidence === "string" ? r.confidence : undefined,
+                summary: typeof r.summary === "string" ? r.summary : "",
+              }))
+          : undefined;
+        const finalContent = composeQuotaRadarContent({
+          entries: rawEntries,
+          content: typeof body.content === "string" ? body.content : undefined,
+          updatedMs: nowMs,
+          expiresMs,
+        });
+        if (!finalContent) {
+          sendJson(res, 400, { error: "Provide at least one radar entry or non-empty content" });
+          return;
+        }
+        if (parseQuotaRadarExpiresMs(finalContent) === null) {
+          sendJson(res, 400, { error: "Custom radar header is missing a valid expires: timestamp" });
+          return;
+        }
+
+        const result = await handleMemoryStore(
+          {
+            content: finalContent,
+            store: "global",
+            memoryType: "note",
+            tags: [QUOTA_RADAR_TAG, QUOTA_RADAR_SLOT],
+            slot: QUOTA_RADAR_SLOT,
+            kind: "memory",
+          },
+          this.getSettings,
+          "paseo-web",
+          { dataDir, registryPath },
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.message });
+          return;
+        }
+        invalidateContextCache();
+        invalidateInsightsCache();
+        const radar = await buildQuotaRadarSnapshot(provider, {
+          locale,
+          timeoutMs: Math.max(settings.injectTimeoutMs, 4500),
+          usageSourceEnabled: settings.enableQuotaRadarUsageSource,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          contentHash: result.contentHash,
+          message: result.message,
+          radar,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/radar/clear") {
+        const body = await readJsonBody(req);
+        const locale: StudioLocale = normalizeLocale(
+          (typeof body.locale === "string" ? body.locale : undefined) ?? settings.locale,
+        );
+        const mode = body.mode === "expired" ? "expired" : "all";
+        const timeoutMs = Math.max(settings.injectTimeoutMs, 6000);
+        const resClear =
+          mode === "expired"
+            ? await cleanupExpiredQuotaRadar(provider, { store: "global", timeoutMs })
+            : await archiveSupersededQuotaRadar(provider, {
+                keepContentHash: "",
+                store: "global",
+                slot: QUOTA_RADAR_SLOT,
+                timeoutMs,
+              });
+        invalidateContextCache();
+        invalidateInsightsCache();
+        appendAuditEvent(
+          {
+            source: "paseo-web",
+            action: "archive",
+            store: "global",
+            status: resClear.errors.length === 0 ? "ok" : "error",
+            detail: `Radar clear (${mode}): archived ${resClear.archivedCount}`,
+          },
+          auditPath,
+        );
+        const radar = await buildQuotaRadarSnapshot(provider, {
+          locale,
+          timeoutMs: Math.max(settings.injectTimeoutMs, 4500),
+          usageSourceEnabled: settings.enableQuotaRadarUsageSource,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          archivedCount: resClear.archivedCount,
+          errors: resClear.errors,
+          radar,
         });
         return;
       }

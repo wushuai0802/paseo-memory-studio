@@ -11,10 +11,16 @@ import {
   type memoryUpdateRpc,
 } from "../shared/contracts.js";
 import { t } from "../shared/i18n.js";
+import {
+  isQuotaRadarTags,
+  QUOTA_RADAR_SLOT,
+  QUOTA_RADAR_TAG,
+} from "../shared/quota-radar.js";
 import type { WritableStore } from "../shared/workspace-map.js";
 import { appendAuditEvent } from "./audit-log.js";
 import { fetchWorkspaceContext, invalidateContextCache } from "./context-builder.js";
 import { invalidateInsightsCache } from "./insights-engine.js";
+import { archiveSupersededQuotaRadar } from "./quota-radar-service.js";
 import { isLiveSensitiveWorkspacePath, resolveLiveWorkspaceScope } from "./registry-loader.js";
 import { resolveStorageProvider } from "./storage/index.js";
 
@@ -121,6 +127,7 @@ export async function handleMemoryContext(
       preferenceItems: [],
       mistakeItems: [],
       recentItems: [],
+      quotaRadarItems: [],
       summaryMarkdown: t(
         locale,
         `Workspace matched sensitive path protection (${scope.sensitiveReason ?? "blocked"}). Memory read/write disabled.`,
@@ -150,6 +157,7 @@ export async function handleMemoryContext(
       preferenceItems: bundle.preferenceItems,
       mistakeItems: bundle.mistakeItems,
       recentItems: bundle.recentItems,
+      quotaRadarItems: bundle.quotaRadarItems,
       summaryMarkdown: bundle.summaryMarkdown,
       latencyMs: bundle.latencyMs,
       error: null,
@@ -162,6 +170,7 @@ export async function handleMemoryContext(
       preferenceItems: [],
       mistakeItems: [],
       recentItems: [],
+      quotaRadarItems: [],
       summaryMarkdown: t(
         locale,
         "Memory storage is unreachable or timed out.",
@@ -179,6 +188,26 @@ export function buildStoreTags(input: {
   slot?: string;
 }): string[] {
   const cleaned = input.tags.filter(Boolean);
+  if (isQuotaRadarTags(cleaned, input.slot)) {
+    const stripped = cleaned.filter((raw) => {
+      const low = raw.trim().toLowerCase();
+      return (
+        low !== "canonical" &&
+        low !== "pending-note" &&
+        low !== "status:open" &&
+        low !== "status:done"
+      );
+    });
+    return Array.from(
+      new Set([
+        ...stripped,
+        QUOTA_RADAR_TAG,
+        QUOTA_RADAR_SLOT,
+        "domain:global",
+        "agent:paseo",
+      ]),
+    );
+  }
   const hasStatusTag = cleaned.some((tag) => /^status:/i.test(tag));
   return Array.from(
     new Set(
@@ -231,11 +260,14 @@ export async function handleMemoryStore(
   }
 
   const provider = await resolveStorageProvider(settings, { dataDir: options?.dataDir });
-  const targetStore: WritableStore = input.kind === "preference" ? "global" : input.store;
+  const isRadar = isQuotaRadarTags(input.tags, input.slot);
+  const targetStore: WritableStore =
+    input.kind === "preference" || isRadar ? "global" : input.store;
   const tags = buildStoreTags(input);
 
-  const memoryType =
-    input.kind === "mistake"
+  const memoryType = isRadar
+    ? "note"
+    : input.kind === "mistake"
       ? "mistake"
       : input.kind === "note"
         ? "pending_note"
@@ -243,6 +275,7 @@ export async function handleMemoryStore(
           ? "user_preference"
           : input.memoryType || "handoff";
 
+  const slotValue = isRadar ? QUOTA_RADAR_SLOT : input.slot;
   const result = await provider.storeMemory({
     content: input.content,
     store: targetStore,
@@ -251,12 +284,29 @@ export async function handleMemoryStore(
     metadata: {
       source: auditSource,
       kind: input.kind,
-      ...(input.slot ? { slot: input.slot } : {}),
+      ...(slotValue ? { slot: slotValue } : {}),
     },
     timeoutMs: 6000,
   });
 
   if (result.ok) {
+    let message = result.message;
+    let archiveDetail = "";
+    if (isRadar && result.contentHash) {
+      const archived = await archiveSupersededQuotaRadar(provider, {
+        keepContentHash: result.contentHash,
+        store: "global",
+        slot: QUOTA_RADAR_SLOT,
+        timeoutMs: 6000,
+      });
+      if (archived.archivedCount > 0) {
+        archiveDetail =
+          locale === "zh-CN"
+            ? `（已自动归档旧雷达副本 ${archived.archivedCount} 条）`
+            : ` (archived ${archived.archivedCount} superseded radar item(s))`;
+        message = `${message}${archiveDetail}`;
+      }
+    }
     invalidateContextCache();
     invalidateInsightsCache();
     appendAuditEvent({
@@ -264,8 +314,9 @@ export async function handleMemoryStore(
       action: "store",
       store: targetStore,
       status: "ok",
-      detail: `Stored ${memoryType} #${result.contentHash?.slice(0, 8) ?? "?"}`,
+      detail: `Stored ${memoryType} #${result.contentHash?.slice(0, 8) ?? "?"}${archiveDetail}`,
     });
+    return { ...result, message };
   } else if (result.secretLabel) {
     appendAuditEvent({
       source: auditSource,

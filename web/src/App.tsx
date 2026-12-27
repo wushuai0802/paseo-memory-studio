@@ -8,6 +8,7 @@ import {
   Languages,
   Lock,
   LogOut,
+  Radar,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -20,6 +21,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, ApiRequestError } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
 import { PlainGuideDrawer } from "./components/PlainGuideDrawer";
+import { RadarModal } from "./components/RadarModal";
 import {
   loadStoredWebLocale,
   normalizeWebLocale,
@@ -33,6 +35,7 @@ import type {
   GlossaryTopic,
   MainView,
   ProjectRegistryEntry,
+  QuotaRadarSnapshotResponse,
   StatusResponse,
   TriageDraft,
   WebLocale,
@@ -48,11 +51,12 @@ const DENSITY_KEY = "memory-studio-density";
 const THEME_KEY = "memory-studio-theme";
 const DENSITY_ORDER: FontDensity[] = ["compact", "comfortable", "large"];
 
-function readInitialRouteParams(): { view: MainView; agentId: string | null } {
+function readInitialRouteParams(): { view: MainView; agentId: string | null; radarOpen: boolean } {
   try {
     const params = new URLSearchParams(window.location.search);
     const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
     const rawAgentId = (params.get("agentId") ?? "").trim() || null;
+    const radarOpen = params.get("radar") === "1";
     if (
       rawTab === "hub" ||
       rawTab === "projects" ||
@@ -60,15 +64,16 @@ function readInitialRouteParams(): { view: MainView; agentId: string | null } {
       rawTab === "cleanup" ||
       rawTab === "handoff"
     ) {
-      return { view: rawTab, agentId: rawAgentId };
+      return { view: rawTab, agentId: rawAgentId, radarOpen };
     }
     if (rawAgentId) {
-      return { view: "handoff", agentId: rawAgentId };
+      return { view: "handoff", agentId: rawAgentId, radarOpen };
     }
+    return { view: "hub", agentId: null, radarOpen };
   } catch {
     // ignore URL parse errors
   }
-  return { view: "hub", agentId: null };
+  return { view: "hub", agentId: null, radarOpen: false };
 }
 
 function consumeHashAccessToken(): string | null {
@@ -112,6 +117,7 @@ export default function App() {
   const [cleanupStoreFilter, setCleanupStoreFilter] = useState<string>("all");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [radarOpen, setRadarOpen] = useState(initialRoute.radarOpen);
   const [draftSeed, setDraftSeed] = useState<string | undefined>(undefined);
   const [resetSignal, setResetSignal] = useState(0);
 
@@ -121,11 +127,13 @@ export default function App() {
   const [botsResp, setBotsResp] = useState<BotsResponse | null>(null);
   const [drafts, setDrafts] = useState<TriageDraft[]>([]);
   const [glossaryTopics, setGlossaryTopics] = useState<GlossaryTopic[]>([]);
+  const [radar, setRadar] = useState<QuotaRadarSnapshotResponse | null>(null);
+  const [loadingRadar, setLoadingRadar] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const [authState, setAuthState] = useState<"checking" | "locked" | "authenticated">("checking");
   const [authRequired, setAuthRequired] = useState(false);
-  const [pluginVersion, setPluginVersion] = useState("1.1.0");
+  const [pluginVersion, setPluginVersion] = useState("1.3.0");
   const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -167,10 +175,49 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  function clearSessionData() {
+    setStatus(null);
+    setProjects([]);
+    setInsights(null);
+    setBotsResp(null);
+    setDrafts([]);
+    setGlossaryTopics([]);
+    setRadar(null);
+    setRadarOpen(false);
+  }
+
+  function handleUnauthorized(targetLocale: WebLocale) {
+    clearSessionData();
+    setAuthRequired(true);
+    setAuthState("locked");
+    setAuthError(
+      pick(
+        targetLocale,
+        "Session expired or access token was rotated. Please unlock again.",
+        "会话已过期或访问令牌已轮换，请重新输入令牌解锁。",
+      ),
+    );
+  }
+
+  async function refreshRadar(targetLocale = locale) {
+    setLoadingRadar(true);
+    try {
+      const radarRes = await api.getRadar(targetLocale);
+      setRadar(radarRes);
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.status === 401) {
+        handleUnauthorized(targetLocale);
+      }
+      // ignore other transient radar failures
+    } finally {
+      setLoadingRadar(false);
+    }
+  }
+
   async function refreshAll(forceInsights = false, targetLocale = locale) {
     setRefreshing(true);
     try {
-      const [statusRes, projRes, insightsRes, botsRes, draftsRes, glossaryRes] =
+      const [statusRes, projRes, insightsRes, botsRes, draftsRes, glossaryRes, radarRes] =
         await Promise.all([
           api.getStatus(),
           api.getProjects(),
@@ -178,6 +225,7 @@ export default function App() {
           api.getBots(),
           api.getDrafts(),
           api.getGlossary(targetLocale),
+          api.getRadar(targetLocale),
         ]);
       setStatus(statusRes);
       if (statusRes.pluginVersion) {
@@ -188,6 +236,7 @@ export default function App() {
       setBotsResp(botsRes);
       setDrafts(draftsRes.drafts);
       setGlossaryTopics(glossaryRes.topics);
+      setRadar(radarRes);
 
       if (!localePinnedByUser && statusRes.locale) {
         const serverLocale = normalizeWebLocale(statusRes.locale);
@@ -197,21 +246,7 @@ export default function App() {
       }
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
-        setStatus(null);
-        setProjects([]);
-        setInsights(null);
-        setBotsResp(null);
-        setDrafts([]);
-        setGlossaryTopics([]);
-        setAuthRequired(true);
-        setAuthState("locked");
-        setAuthError(
-          pick(
-            targetLocale,
-            "Session expired or access token was rotated. Please unlock again.",
-            "会话已过期或访问令牌已轮换，请重新输入令牌解锁。",
-          ),
-        );
+        handleUnauthorized(targetLocale);
       }
       // ignore other transient reload failures
     } finally {
@@ -317,15 +352,18 @@ export default function App() {
     } catch {
       // ignore logout error and clear local view anyway
     }
-    setStatus(null);
-    setProjects([]);
-    setInsights(null);
-    setBotsResp(null);
-    setDrafts([]);
-    setGlossaryTopics([]);
+    clearSessionData();
     setAuthError(null);
     setAuthState("locked");
   }
+
+  const radarDotClass = useMemo(() => {
+    if (radar?.details?.some((d) => d.tone === "danger")) return "bg-rose-400";
+    if (radar?.details?.some((d) => d.tone === "warning")) return "bg-amber-400";
+    if (radar?.active) return "bg-emerald-400";
+    if (radar?.expired) return "bg-amber-400/60";
+    return "bg-[var(--text-muted)]";
+  }, [radar]);
 
   const knownStores = useMemo(() => {
     const set = new Set<string>(["work", "personal", "global", "default"]);
@@ -523,6 +561,20 @@ export default function App() {
         <div className="flex items-center gap-1">
           <button
             type="button"
+            onClick={() => {
+              setRadarOpen(true);
+              void refreshRadar(locale);
+            }}
+            title={pick(locale, "Quota & Reset Radar", "额度与重置雷达")}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] cursor-pointer"
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${radarDotClass}`} />
+            <Radar className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden lg:inline">{pick(locale, "Radar", "雷达")}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={toggleLocale}
             title={pick(locale, "Switch language (EN / 中文)", "切换界面语言（英文 / 中文）")}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] cursor-pointer"
@@ -661,6 +713,7 @@ export default function App() {
               initialAgentId={handoffAgentId}
               knownStores={knownStores}
               onUnauthorized={() => {
+                clearSessionData();
                 setAuthRequired(true);
                 setAuthState("locked");
               }}
@@ -695,6 +748,16 @@ export default function App() {
         locale={locale}
         topics={glossaryTopics}
         totalMemories={status?.health.totalMemories ?? null}
+      />
+
+      <RadarModal
+        open={radarOpen}
+        locale={locale}
+        radar={radar}
+        loading={loadingRadar}
+        onClose={() => setRadarOpen(false)}
+        onRefresh={() => refreshRadar(locale)}
+        onRadarUpdated={setRadar}
       />
     </div>
   );

@@ -6,6 +6,7 @@ import {
   type MemoryStudioSettingsValues,
 } from "../shared/contracts.js";
 import { t, type StudioLocale } from "../shared/i18n.js";
+import { isQuotaRadarTags, QUOTA_RADAR_SLOT } from "../shared/quota-radar.js";
 import { appendAuditEvent } from "./audit-log.js";
 import type { ContextGuardService } from "./context-guard.js";
 import {
@@ -210,7 +211,14 @@ export function createMemoryStudioAgentTools(
           text: res.summaryMarkdown || res.error,
           structuredContent: {
             scope: res.scope,
-            counts: { openNotes: 0, canonical: 0, preferences: 0, mistakes: 0, recent: 0 },
+            counts: {
+              openNotes: 0,
+              canonical: 0,
+              preferences: 0,
+              mistakes: 0,
+              recent: 0,
+              quotaRadar: 0,
+            },
             error: res.error,
           },
         };
@@ -226,6 +234,7 @@ export function createMemoryStudioAgentTools(
             preferences: res.preferenceItems.length,
             mistakes: res.mistakeItems.length,
             recent: res.recentItems.length,
+            quotaRadar: res.quotaRadarItems.length,
           },
           error: null,
         },
@@ -267,17 +276,24 @@ export function createMemoryStudioAgentTools(
         };
       }
 
-      const targetStore = input.store ?? scope.store;
+      const isRadar = isQuotaRadarTags(input.tags ?? [], input.slot);
+      const targetStore =
+        input.kind === "preference" || isRadar ? "global" : input.store ?? scope.store;
       const mergedTags = Array.from(
-        new Set([scope.projectTag, scope.projectSlug, ...(input.tags ?? [])].filter(Boolean)),
+        new Set(
+          (isRadar
+            ? [...(input.tags ?? [])]
+            : [scope.projectTag, scope.projectSlug, ...(input.tags ?? [])]
+          ).filter(Boolean),
+        ),
       );
       const res = await handleMemoryStore(
         {
           content: input.content,
           store: targetStore,
-          memoryType: input.kind === "memory" ? "note" : input.kind,
+          memoryType: isRadar ? "note" : input.kind === "memory" ? "note" : input.kind,
           tags: mergedTags,
-          slot: input.slot,
+          slot: isRadar ? QUOTA_RADAR_SLOT : input.slot,
           kind: input.kind,
           sourceCwd: context.agent.cwd,
         },

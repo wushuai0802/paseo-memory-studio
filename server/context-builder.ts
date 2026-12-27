@@ -1,5 +1,11 @@
 import type { MemoryItem } from "../shared/contracts.js";
 import { t, type StudioLocale } from "../shared/i18n.js";
+import {
+  formatQuotaRadarSection,
+  isQuotaRadarItem,
+  pickLatestActiveQuotaRadar,
+  QUOTA_RADAR_TAG,
+} from "../shared/quota-radar.js";
 import type { WorkspaceMemoryScope } from "../shared/workspace-map.js";
 import { resolveLiveWorkspaceScope } from "./registry-loader.js";
 import type { MemoryStorageProvider } from "./storage/types.js";
@@ -11,6 +17,7 @@ export interface WorkspaceContextBundle {
   preferenceItems: MemoryItem[];
   mistakeItems: MemoryItem[];
   recentItems: MemoryItem[];
+  quotaRadarItems: MemoryItem[];
   summaryMarkdown: string;
   systemPromptBlock: string;
   latencyMs: number;
@@ -153,6 +160,7 @@ export async function fetchWorkspaceContext(input: {
       preferenceItems: [],
       mistakeItems: [],
       recentItems: [],
+      quotaRadarItems: [],
       summaryMarkdown: t(
         locale,
         `Workspace matched sensitive path protection (${scope.sensitiveReason ?? "blocked"}). Automatic memory read/write is disabled.`,
@@ -184,7 +192,7 @@ export async function fetchWorkspaceContext(input: {
   const semanticQuery =
     input.query?.trim() || `${scope.label} ${scope.projectSlug} handoff baseline`;
 
-  const [notesRes, domainRes, globalRes, prefRes, mistakeRes, semanticRes] =
+  const [notesRes, domainRes, globalRes, prefRes, mistakeRes, semanticRes, radarRes] =
     await Promise.allSettled([
       input.provider.searchByTags({
         tags: ["pending-note", "status:open"],
@@ -229,12 +237,23 @@ export async function fetchWorkspaceContext(input: {
         nResults: Math.max(limit * 2, 6),
         timeoutMs,
       }),
+      input.provider.searchByTags({
+        tags: [QUOTA_RADAR_TAG],
+        matchAll: false,
+        store: "global",
+        limit: 3,
+        timeoutMs,
+      }),
     ]);
+
+  const quotaRadarItems =
+    radarRes.status === "fulfilled" ? pickLatestActiveQuotaRadar(radarRes.value) : [];
 
   const seen = new Set<string>();
   const takeUnique = (items: MemoryItem[], cap: number): MemoryItem[] => {
     const picked: MemoryItem[] = [];
     for (const item of items) {
+      if (isQuotaRadarItem(item)) continue;
       if (seen.has(item.contentHash)) continue;
       seen.add(item.contentHash);
       picked.push(item);
@@ -277,11 +296,14 @@ export async function fetchWorkspaceContext(input: {
     `工作区域映射：store="${scope.store}"，项目标签 "${scope.projectTag}" / "${scope.projectSlug}"，交接槽前缀 "${scope.slotPrefix}"。`,
   );
 
+  const radarSection = formatQuotaRadarSection(quotaRadarItems, locale, 180);
+
   const mdSections = [
     headerSection,
     buildSection(t(locale, "Open Notes", "未完待办（Open Notes）"), openNotes, 180),
     buildSection(t(locale, "Canonical Cards", "权威卡片（Canonical）"), canonicalItems, 220),
     buildSection(t(locale, "User Preferences", "用户协作偏好（Preferences）"), preferenceItems, 160),
+    radarSection,
     buildSection(t(locale, "Mistake Notes", "避坑笔记（Mistake Notes）"), mistakeItems, 200),
     buildSection(t(locale, "Related Handoffs", "近期相关记忆 / 交接"), recentItems, 180),
   ];
@@ -295,6 +317,7 @@ export async function fetchWorkspaceContext(input: {
       buildSection("Open Notes", openNotes, 170),
       buildSection("Canonical Cards", canonicalItems, 200),
       buildSection("User Preferences", preferenceItems, 150),
+      radarSection,
       buildSection("Mistake Notes", mistakeItems, 180),
       buildSection("Related Handoffs", recentItems, 160),
       t(
@@ -310,6 +333,7 @@ export async function fetchWorkspaceContext(input: {
     openNotes.length +
     canonicalItems.length +
     preferenceItems.length +
+    quotaRadarItems.length +
     mistakeItems.length +
     recentItems.length;
 
@@ -322,6 +346,7 @@ export async function fetchWorkspaceContext(input: {
     preferenceItems,
     mistakeItems,
     recentItems,
+    quotaRadarItems,
     summaryMarkdown:
       summaryMarkdown ||
       t(

@@ -1,4 +1,5 @@
 import type { MemoryItem, StorageMode } from "../../shared/contracts.js";
+import { isQuotaRadarItem, QUOTA_RADAR_SLOT } from "../../shared/quota-radar.js";
 import type { MemoryStore, WritableStore } from "../../shared/workspace-map.js";
 
 export const PROTECTED_ARCHIVE_TAGS = new Set([
@@ -14,15 +15,22 @@ export function isProtectedMemoryItem(
   if (item.memoryType?.toLowerCase() === "consolidation-run") {
     return "consolidation-run log";
   }
+  const isRadar = isQuotaRadarItem(item);
   for (const rawTag of item.tags) {
     const tag = rawTag.toLowerCase();
     if (tag === "consolidation-run") {
       return "consolidation-run tag";
     }
     if (PROTECTED_ARCHIVE_TAGS.has(tag)) {
+      if (isRadar && tag === "pending-note") {
+        continue;
+      }
       return `protected tag (${rawTag})`;
     }
     if (tag.startsWith("slot:")) {
+      if (tag === QUOTA_RADAR_SLOT || isRadar) {
+        continue;
+      }
       return `canonical slot (${rawTag})`;
     }
   }

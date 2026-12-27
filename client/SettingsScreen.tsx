@@ -788,6 +788,23 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
               rotateTokenMutation.mutate();
             }}
           />
+          <SettingsSwitch
+            label={t(
+              locale,
+              "Show Quota & Reset Radar in Paseo Usage panel",
+              "在 Paseo「使用情况」面板显示额度与重置雷达",
+            )}
+            hint={t(
+              locale,
+              "Off by default to avoid empty usage cards. Turn on after publishing a TTL radar entry in Web Console or via memory_studio_store.",
+              "默认关闭避免给未使用雷达的用户显示空卡片；在 Web 控制台或通过工具发布 TTL 雷达条目后可开启。",
+            )}
+            value={values.enableQuotaRadarUsageSource}
+            disabled={saving}
+            onValueChange={(enableQuotaRadarUsageSource) =>
+              void patchValues({ enableQuotaRadarUsageSource })
+            }
+          />
           <SettingsAction
             label={t(locale, "Reset all settings", "重置全部插件设置")}
             actionLabel={t(locale, "Reset Defaults", "恢复默认")}

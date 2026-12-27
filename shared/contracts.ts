@@ -67,6 +67,7 @@ export const memoryStudioSettingsSchema = z.object({
   webConsolePort: z.number().int().min(1024).max(65535).default(6768),
   webConsoleBindPrivateNet: z.boolean().default(false),
   enableBotsIntegration: z.boolean().default(false),
+  enableQuotaRadarUsageSource: z.boolean().default(false),
   locale: LocaleSchema.default("en"),
 });
 
@@ -164,6 +165,7 @@ export const memoryContextRpc = defineRpc({
     preferenceItems: z.array(MemoryItemSchema).default([]),
     mistakeItems: z.array(MemoryItemSchema),
     recentItems: z.array(MemoryItemSchema),
+    quotaRadarItems: z.array(MemoryItemSchema).default([]),
     summaryMarkdown: z.string(),
     latencyMs: z.number(),
     error: z.string().nullable().optional(),

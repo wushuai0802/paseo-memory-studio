@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
 import {
   guardActionRpc,
   guardStatusRpc,
@@ -41,6 +42,7 @@ import {
   makeDefaultSettings,
 } from "./server/handlers.js";
 import { HandoffOrchestrator } from "./server/handoff-orchestrator.js";
+import { buildQuotaRadarUsageReport } from "./server/quota-radar-service.js";
 import { resolveLiveWorkspaceScope } from "./server/registry-loader.js";
 import { closeLocalStorageProviders, resolveStorageProvider } from "./server/storage/index.js";
 import { MemoryWebConsoleServer } from "./server/web-console.js";
@@ -342,6 +344,44 @@ export default function contribute(server: PluginServerContext) {
     activeWebConsole.attachPaseoApi(context?.paseo);
     await guard.onArchiveAfter(payload.agent.id);
   });
+
+  if (typeof server.registerUsageSource === "function") {
+    const quotaRadarUsageInputSchema = z
+      .object({ kind: z.literal("global-quota-radar") })
+      .strict();
+    server.registerUsageSource({
+      id: "quota-radar",
+      label: "Quota & Reset Radar",
+      icon: "assets/radar-icon.svg",
+      providers: ["codex", "claude", "antigravity"],
+      cacheTtlMs: 120_000,
+      input: quotaRadarUsageInputSchema,
+      discover: async (scope) => {
+        if (scope.kind !== "global") return [];
+        const cfg = await readSettings();
+        if (!cfg.enableQuotaRadarUsageSource) return [];
+        return [
+          {
+            key: "quota-radar-global",
+            label:
+              cfg.locale === "zh-CN"
+                ? "全局 TTL 额度与重置提醒"
+                : "Global TTL Quota & Advisory Radar",
+            provider: "codex",
+            input: { kind: "global-quota-radar" },
+          },
+        ];
+      },
+      fetch: async () => {
+        const cfg = await readSettings();
+        const provider = await resolveStorageProvider(cfg);
+        return buildQuotaRadarUsageReport(provider, {
+          locale: cfg.locale,
+          timeoutMs: Math.max(cfg.injectTimeoutMs, 3500),
+        });
+      },
+    });
+  }
 
   return () => {
     unsubscribeSettings();

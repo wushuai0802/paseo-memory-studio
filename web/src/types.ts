@@ -425,3 +425,40 @@ export interface HandoffExecuteResponse {
   serverId: string | null;
   newAgentDeepLink: string | null;
 }
+
+export interface QuotaRadarEntryDetail {
+  id: string;
+  providerLabel: string;
+  confidence: string;
+  confidenceKey: "official" | "cross_checked" | "unverified" | "advisory";
+  summary: string;
+  label: string;
+  value: string;
+  tone: "default" | "ok" | "warning" | "danger";
+  expiresIso: string;
+  updatedIso: string | null;
+}
+
+export interface QuotaRadarHistoryItem {
+  contentHash: string;
+  content: string;
+  updatedAtIso: string | null;
+  expiresIso: string | null;
+  expired: boolean;
+  isActive: boolean;
+}
+
+export interface QuotaRadarSnapshotResponse {
+  active: MemoryItem | null;
+  details: QuotaRadarEntryDetail[];
+  expiresIso: string | null;
+  updatedIso: string | null;
+  expired: boolean;
+  injectionPreview: string;
+  usageSourceEnabled: boolean;
+  usagePreview: {
+    planLabel: string;
+    details: QuotaRadarEntryDetail[];
+  };
+  recentItems: QuotaRadarHistoryItem[];
+}

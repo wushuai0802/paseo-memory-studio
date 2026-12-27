@@ -17,6 +17,7 @@ import type {
   MemoryProjectRegistry,
   ProjectPreviewResponse,
   ProjectRegistryEntry,
+  QuotaRadarSnapshotResponse,
   ResolvedScopeResponse,
   StatusResponse,
   ThoughtIntent,
@@ -421,6 +422,46 @@ export const api = {
       method: "POST",
       mutating: true,
       body: JSON.stringify(input),
+    });
+  },
+
+  getRadar(locale?: WebLocale): Promise<QuotaRadarSnapshotResponse> {
+    const qs = locale ? `?lang=${encodeURIComponent(locale)}` : "";
+    return requestJson<QuotaRadarSnapshotResponse>(`/api/radar${qs}`);
+  },
+
+  publishRadar(input: {
+    entries?: Array<{ provider: string; confidence?: string; summary: string }>;
+    content?: string;
+    expiresAtIso?: string;
+    ttlHours?: number;
+    locale?: WebLocale;
+  }): Promise<{
+    ok: boolean;
+    contentHash: string | null;
+    message: string;
+    radar: QuotaRadarSnapshotResponse;
+  }> {
+    return requestJson("/api/radar", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify(input),
+    });
+  },
+
+  clearRadar(
+    mode: "all" | "expired" = "all",
+    locale?: WebLocale,
+  ): Promise<{
+    ok: boolean;
+    archivedCount: number;
+    errors: string[];
+    radar: QuotaRadarSnapshotResponse;
+  }> {
+    return requestJson("/api/radar/clear", {
+      method: "POST",
+      mutating: true,
+      body: JSON.stringify({ mode, locale }),
     });
   },
 };
